@@ -22,6 +22,7 @@ use Sidalex\SwooleApp\Classes\Events\SwooleEventHandlersBuilder;
 use Sidalex\SwooleApp\Classes\Events\SwooleEventHandlersRegistry;
 use Sidalex\SwooleApp\Classes\Events\EventHandlerExecutor;
 use Sidalex\SwooleApp\Classes\Events\EventContext;
+use Sidalex\SwooleApp\Classes\Pool\PoolRegistry;
 use Swoole\Coroutine;
 use Swoole\Http\Server;
 
@@ -37,6 +38,7 @@ class Application {
      */
     protected array $routesCollection;
     protected StateContainerWrapper $stateContainer;
+    protected PoolRegistry $connectionPools;
 
     /**
      * @var array<array{class: string, options: array<mixed>}>
@@ -73,6 +75,7 @@ class Application {
             $this->config = new ConfigWrapper($this->configBuilder->getConfig());
             $this->initGlobalMiddlewares();
             $this->initializeRoutes($routesCollectionBuilder);
+            $this->initializeConnectionPools();
             $this->initializeStateContainer();
             $this->initializeWorkerDispatcher();
             $this->initializeEventHandlers();
@@ -184,6 +187,9 @@ class Application {
             $app->shutdownCyclicJobs();
 
             $app->eventHandlerExecutor->executeAfterHandlers($server, $context);
+
+            // Pools close last, so the "after" handlers can still use them.
+            $app->getConnectionPools()->closeAll();
         });
 
         // Обработчик HTTP запросов
@@ -311,6 +317,23 @@ class Application {
     private function initializeRoutes(?RoutesCollectionBuilder $routesCollectionBuilder): void {
         $routeBuilder = $routesCollectionBuilder ?? new RoutesCollectionBuilder($this->config);
         $this->routesCollection = $routeBuilder->buildRoutesCollection();
+    }
+
+    /**
+     * Connection pools from the `connectionPools` config. Only definitions are created here, in the
+     * master process; every worker opens its own connections on first use, after the fork.
+     */
+    private function initializeConnectionPools(): void {
+        $this->connectionPools = PoolRegistry::fromConfig(
+            $this->config->getConfigFromKey(ApplicationConstants::APP_CONNECTION_POOLS_CONFIG_NAME)
+        );
+    }
+
+    /**
+     * Named connection pools of the application ({@see PoolRegistry}).
+     */
+    public function getConnectionPools(): PoolRegistry {
+        return $this->connectionPools;
     }
 
     /**
