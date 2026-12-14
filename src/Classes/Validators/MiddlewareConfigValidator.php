@@ -18,7 +18,7 @@ class MiddlewareConfigValidator implements ConfigValidatorInterface
     }
 
     /**
-     * @param array<int, array{class: string, options: array<mixed>}> $middlewares
+     * @param array<int, mixed> $middlewares entries: class name, array or (from JSON) object
      * @param string $configKey
      */
     private function validateMiddlewareList(array $middlewares, string $configKey): void
@@ -33,7 +33,7 @@ class MiddlewareConfigValidator implements ConfigValidatorInterface
     }
 
     /**
-     * @param array<mixed>|string $middlewareConfig
+     * @param array<mixed>|string|\stdClass $middlewareConfig
      * @param string $configKey
      * @param int $index
      * @return string
@@ -42,6 +42,10 @@ class MiddlewareConfigValidator implements ConfigValidatorInterface
     {
         if (is_string($middlewareConfig)) {
             return $middlewareConfig;
+        }
+        if ($middlewareConfig instanceof \stdClass) {
+            // An entry decoded from JSON: {"class": "...", "options": {...}}
+            $middlewareConfig = (array) $middlewareConfig;
         }
 
         if (is_array($middlewareConfig) && isset($middlewareConfig['class']) && is_string($middlewareConfig['class'])) {

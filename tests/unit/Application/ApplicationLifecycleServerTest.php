@@ -40,6 +40,7 @@ final class ApplicationLifecycleServerTest extends TestCase
         $this->assertStringNotContainsString('[killed', $output, $output);
         $this->assertStringNotContainsString('deadlock', $output, $output);
         $this->assertStringNotContainsString('Warning', $output, $output);
+        $this->assertStringNotContainsString('onFinish', $output, 'task() needs a finish callback.');
         $this->assertStringNotContainsString('Fatal', $output, $output);
         $this->assertStringNotContainsString('forced termination', $output, $output);
 

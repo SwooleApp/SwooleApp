@@ -152,6 +152,20 @@ final class ApplicationRuntimeTest extends TestCase
         }
     }
 
+    public function testRegistersAFinishHandlerWhenThereAreTaskWorkers(): void
+    {
+        foreach ([2 => true, 0 => false] as $taskWorkers => $expected) {
+            $config = (object) ['controllers' => [], 'SWOOLE' => (object) ['task_worker_num' => $taskWorkers]];
+            $app = new Application($config, logger: new NullLogger());
+            $server = CallbackCapturingServer::shared();
+            $server->set(['task_worker_num' => $taskWorkers]);
+            (new \ReflectionProperty(Application::class, 'server'))->setValue($app, $server);
+            (new \ReflectionMethod(Application::class, 'registerServerHandlers'))->invoke($app);
+
+            $this->assertSame($expected, isset($server->callbacks['finish']), "task_worker_num = {$taskWorkers}");
+        }
+    }
+
     private function quietly(callable $callback): mixed
     {
         $previous = ini_set('error_log', '/dev/null');
