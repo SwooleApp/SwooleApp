@@ -8,17 +8,12 @@ use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use PHPUnit\Framework\TestCase;
 use Sidalex\SwooleApp\Application;
-use Sidalex\SwooleApp\Classes\Builder\RoutesCollectionBuilder;
-use Sidalex\SwooleApp\Classes\Controllers\AbstractController;
-use Sidalex\SwooleApp\Classes\Controllers\Route;
 use Sidalex\SwooleApp\Classes\Pool\ConnectionPool;
 use Sidalex\SwooleApp\Classes\Pool\PoolRegistry;
 use Swoole\Coroutine;
 use Swoole\Coroutine\Http\Client;
-use Swoole\Process;
 use tests\TestData\Pool\Co;
-use tests\TestData\Pool\FakeConfigurableFactory;
-use tests\TestData\Pool\FakeConnection;
+use tests\TestData\Server\ServerProcess;
 
 /**
  * Starts a real Swoole HTTP server with two workers and sends concurrent requests: every
@@ -33,35 +28,18 @@ final class ApplicationConnectionPoolsServerTest extends TestCase
 {
     public function testEveryWorkerUsesConnectionsOpenedInItsOwnProcess(): void
     {
-        $port = random_int(20000, 40000);
-
-        $serverProcess = new Process(static function () use ($port): void {
-            $config = new \stdClass();
-            $config->controllers = [];
-            $config->SWOOLE = (object) ['worker_num' => 2, 'task_worker_num' => 0, 'log_level' => SWOOLE_LOG_ERROR];
-            $config->connectionPools = (object) [
-                'db' => (object) ['factory' => FakeConfigurableFactory::class, 'size' => 2],
-            ];
-            $app = new Application($config, [], null, new PoolStatusRoutes(new \Sidalex\SwooleApp\Classes\Wrapper\ConfigWrapper($config)));
-
-            // The master touches the pool before the fork, which used to leak its socket into every worker.
-            Co::run(fn() => $app->getConnectionPools()->connection('db'));
-
-            $app->createServer('127.0.0.1', $port)->start();
-        }, true);
-        $serverProcess->start();
+        $server = new ServerProcess(__DIR__ . '/../../TestData/Server/pool-server.php');
 
         try {
-            $responses = $this->requestConcurrently($port, 40);
+            $responses = $this->requestConcurrently($server->port, 40);
         } finally {
-            Process::kill($serverProcess->pid, SIGTERM);
-            Process::wait(true);
+            $output = $server->stop();
         }
 
-        $this->assertCount(40, $responses);
+        $this->assertCount(40, $responses, $output);
         $workerPids = array_unique(array_column($responses, 'workerPid'));
         $this->assertCount(2, $workerPids, 'Both workers served requests.');
-        $this->assertNotContains($serverProcess->pid, $workerPids);
+        $this->assertNotContains($server->pid(), $workerPids);
 
         foreach ($responses as $response) {
             $this->assertSame($response['workerPid'], $response['connectionPid'], 'A worker used a connection of another process.');
@@ -105,30 +83,3 @@ final class ApplicationConnectionPoolsServerTest extends TestCase
     }
 }
 
-#[Route(uri: '/pool-status', method: 'GET')]
-final class PoolStatusController extends AbstractController
-{
-    public function execute(): \Swoole\Http\Response
-    {
-        $pools = $this->application->getConnectionPools();
-        $connection = $pools->connection('db');
-        Coroutine::sleep(0.005); // keep the connection busy so concurrent requests need more of them
-
-        $this->response->header('Content-Type', 'application/json');
-        $this->response->end(json_encode([
-            'workerPid' => getmypid(),
-            'connectionPid' => $connection instanceof FakeConnection ? $connection->pid : null,
-            'open' => $pools->stats()['db']->open,
-        ], JSON_THROW_ON_ERROR));
-
-        return $this->response;
-    }
-}
-
-final class PoolStatusRoutes extends RoutesCollectionBuilder
-{
-    public function buildRoutesCollection(?array $controllerClassesList = null): array
-    {
-        return parent::buildRoutesCollection([PoolStatusController::class]);
-    }
-}

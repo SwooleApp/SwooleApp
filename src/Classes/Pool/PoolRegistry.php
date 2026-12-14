@@ -306,7 +306,7 @@ final class PoolRegistry
             }
             throw new PoolUsageException(
                 'A connection can only be bound inside a Swoole coroutine. Use the pool only after the server '
-                . 'has started (request handlers, middleware, cyclic jobs, workerStart handlers). Task workers run tasks without a coroutine.',
+                . 'has started (request handlers, middleware, cyclic jobs, worker coroutines, workerStart handlers). Task workers run tasks in a coroutine only with task_enable_coroutine.',
             );
         }
 

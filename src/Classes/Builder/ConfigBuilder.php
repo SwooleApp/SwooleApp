@@ -1,11 +1,26 @@
 <?php
 namespace Sidalex\SwooleApp\Classes\Builder;
 
+use Psr\Log\LoggerAwareInterface;
+use Psr\Log\LoggerAwareTrait;
 use Sidalex\SwooleApp\Classes\Constants\ApplicationConstants;
 use Sidalex\SwooleApp\Classes\Dispatcher\DispatcherInterface;
 use Sidalex\SwooleApp\Classes\Validators\ConfigValidatorInterface;
 
-class ConfigBuilder {
+class ConfigBuilder implements LoggerAwareInterface {
+    use LoggerAwareTrait;
+
+    /** Swoole server settings applied when the config does not set them. */
+    public const DEFAULT_SERVER_SETTINGS = [
+        // Turn blocking I/O (PDO, phpredis, curl, sockets, sleep...) into coroutine switches.
+        // Swoole's own default is 0: every blocking call stops the whole worker.
+        'hook_flags' => 'SWOOLE_HOOK_ALL',
+        // Stop a worker gracefully: workerExit is called and running coroutines may finish.
+        'reload_async' => true,
+        // Seconds a stopping worker waits for its coroutines before it is killed.
+        'max_wait_time' => 10,
+    ];
+
     protected \stdClass $config;
     /**
      * @var string[]
@@ -26,7 +41,9 @@ class ConfigBuilder {
     public function __construct(?\stdClass $baseConfig = null, ?array $envVariables = null, ?string $envFilePath = null) {
         $this->envFilePath = $envFilePath ?? getcwd() . '/.env';
         $this->config = $baseConfig ?? new \stdClass();
-        $this->envVariables = $envVariables ?? $_ENV;
+        // $_ENV is empty unless variables_order contains "E" (the PHP CLI default does not),
+        // so the process environment is read with getenv() as well. $_ENV wins on conflicts.
+        $this->envVariables = $envVariables ?? array_merge(getenv(), $_ENV);
         $this->loadEnvConfig();
     }
 
@@ -198,6 +215,13 @@ class ConfigBuilder {
             }
         }
 
+        foreach (self::DEFAULT_SERVER_SETTINGS as $key => $value) {
+            if (!array_key_exists($key, $config)) {
+                $config[$key] = $value;
+            }
+        }
+        $config['hook_flags'] = $this->parseHookFlags($config['hook_flags']);
+
         if (!isset($config['worker_num'])) {
             $config['worker_num'] = \swoole_cpu_num();
         }
@@ -225,11 +249,11 @@ class ConfigBuilder {
         }
 
         if ($workerNum < 2) {
-            error_log("[SwooleApp] DEDICATED_WORKER требует минимум 2 воркера, используется стандартный диспатчер");
+            $this->log("[SwooleApp] DEDICATED_WORKER требует минимум 2 воркера, используется стандартный диспатчер");
             return null;
         }
 
-        error_log(sprintf(
+        $this->log(sprintf(
             "[SwooleApp] Настройка диспатчера для DEDICATED_WORKER: worker 0 НЕ получает запросы, " .
             "запросы распределяются между воркерами 1-%d",
             $workerNum - 1
@@ -244,6 +268,40 @@ class ConfigBuilder {
 
             return 1 + ($seed % $otherWorkersCount);
         };
+    }
+
+    /**
+     * `hook_flags` may be an integer or, from JSON and environment variables, the names of the
+     * Swoole constants joined with "|": "SWOOLE_HOOK_ALL" or "SWOOLE_HOOK_ALL|SWOOLE_HOOK_CURL".
+     */
+    protected function parseHookFlags(mixed $value): int {
+        if (is_int($value)) {
+            return $value;
+        }
+        if (is_string($value) && preg_match('/^\d+$/', trim($value)) === 1) {
+            return (int) $value;
+        }
+        if (is_string($value)) {
+            $flags = 0;
+            foreach (explode('|', $value) as $name) {
+                $name = trim($name);
+                if (!str_starts_with($name, 'SWOOLE_HOOK_') || !defined($name)) {
+                    throw new \InvalidArgumentException("Unknown Swoole hook flag \"{$name}\" in SWOOLE.hook_flags.");
+                }
+                $flags |= (int) constant($name);
+            }
+            return $flags;
+        }
+
+        throw new \InvalidArgumentException('SWOOLE.hook_flags must be an integer or SWOOLE_HOOK_* names joined with "|".');
+    }
+
+    private function log(string $message): void {
+        if ($this->logger !== null) {
+            $this->logger->info($message);
+            return;
+        }
+        error_log($message);
     }
 
     public function getCyclicJobsStrategy(): string {

@@ -2,11 +2,13 @@
 
 namespace Sidalex\SwooleApp;
 
+use Psr\Log\LoggerAwareInterface;
+use Psr\Log\LoggerInterface;
 use Sidalex\SwooleApp\Classes\Builder\ConfigBuilder;
 use Sidalex\SwooleApp\Classes\Constants\ApplicationConstants;
-use Sidalex\SwooleApp\Classes\CyclicJobs\CyclicJobRunner;
+use Sidalex\SwooleApp\Classes\Http\RequestHandlerInterface;
+use Sidalex\SwooleApp\Classes\Logger\ErrorLogLogger;
 use Sidalex\SwooleApp\Classes\Tasks\Executors\TaskExecutorInterface;
-use Sidalex\SwooleApp\Classes\Validators\ConfigValidatorInterface;
 use Sidalex\SwooleApp\Classes\Builder\NotFoundControllerBuilder;
 use Sidalex\SwooleApp\Classes\Builder\RoutesCollectionBuilder;
 use Sidalex\SwooleApp\Classes\CyclicJobs\CyclicJobsBuilder;
@@ -16,6 +18,8 @@ use Sidalex\SwooleApp\Classes\Initiation\StateContainerInitiationInterface;
 use Sidalex\SwooleApp\Classes\Tasks\Data\TaskDataInterface;
 use Sidalex\SwooleApp\Classes\Tasks\TaskResulted;
 use Sidalex\SwooleApp\Classes\Utils\Utilities;
+use Sidalex\SwooleApp\Classes\Worker\StopSignal;
+use Sidalex\SwooleApp\Classes\Worker\WorkerCoroutineInterface;
 use Sidalex\SwooleApp\Classes\Wrapper\ConfigWrapper;
 use Sidalex\SwooleApp\Classes\Wrapper\StateContainerWrapper;
 use Sidalex\SwooleApp\Classes\Events\SwooleEventHandlersBuilder;
@@ -26,7 +30,7 @@ use Sidalex\SwooleApp\Classes\Pool\PoolRegistry;
 use Swoole\Coroutine;
 use Swoole\Http\Server;
 
-class Application {
+class Application implements LoggerAwareInterface {
     private static ?Application $instance = null;
 
     protected SwooleEventHandlersRegistry $eventHandlersRegistry;
@@ -37,8 +41,21 @@ class Application {
      * @var array<mixed>
      */
     protected array $routesCollection;
+    protected RoutesCollectionBuilder $routesCollectionBuilder;
     protected StateContainerWrapper $stateContainer;
     protected PoolRegistry $connectionPools;
+    protected LoggerInterface $logger;
+    protected ?RequestHandlerInterface $requestHandler = null;
+
+    /**
+     * Stop signal of the current worker; created on workerStart, stopped on workerExit.
+     */
+    protected ?StopSignal $stopSignal = null;
+
+    /**
+     * @var list<WorkerCoroutineInterface|callable(StopSignal, Application, Server): void>
+     */
+    protected array $workerCoroutines = [];
 
     /**
      * @var array<array{class: string, options: array<mixed>}>
@@ -53,6 +70,8 @@ class Application {
      * @param string[] $configValidators
      * @param ConfigBuilder|null $configBuilder
      * @param RoutesCollectionBuilder|null $routesCollectionBuilder
+     * @param LoggerInterface|null $logger logger of the framework; defaults to the `logger` config key,
+     *                                     then to {@see ErrorLogLogger}
      * @throws \ReflectionException
      */
     public function __construct(
@@ -60,7 +79,10 @@ class Application {
         array $configValidators = [],
         ?ConfigBuilder $configBuilder = null,
         ?RoutesCollectionBuilder $routesCollectionBuilder = null,
+        ?LoggerInterface $logger = null,
     ) {
+        $this->logger = $logger ?? new ErrorLogLogger();
+
         try {
             self::$instance = $this;
 
@@ -73,16 +95,57 @@ class Application {
             }
 
             $this->config = new ConfigWrapper($this->configBuilder->getConfig());
+            if ($logger === null) {
+                $this->initializeLogger();
+            }
+            $this->configBuilder->setLogger($this->logger);
             $this->initGlobalMiddlewares();
             $this->initializeRoutes($routesCollectionBuilder);
+            $this->initializeRequestHandler();
             $this->initializeConnectionPools();
             $this->initializeStateContainer();
             $this->initializeWorkerDispatcher();
+            $this->initializeWorkerCoroutines();
             $this->initializeEventHandlers();
         } catch (\Exception $e) {
-            error_log('Application initialization failed: ' . $e->getMessage());
+            $this->logger->error('Application initialization failed: ' . $e->getMessage());
             throw $e;
         }
+    }
+
+    /**
+     * Logger from the `logger` config key: a class implementing PSR-3 LoggerInterface with a
+     * constructor without required arguments.
+     */
+    private function initializeLogger(): void {
+        $loggerClass = $this->config->getConfigFromKey(ApplicationConstants::APP_LOGGER_CONFIG_NAME);
+        if ($loggerClass === null || $loggerClass === '') {
+            return;
+        }
+
+        if (!is_string($loggerClass) || !class_exists($loggerClass)) {
+            throw new \RuntimeException(sprintf('Logger class "%s" not found.', is_string($loggerClass) ? $loggerClass : get_debug_type($loggerClass)));
+        }
+
+        $logger = new $loggerClass();
+        if (!$logger instanceof LoggerInterface) {
+            throw new \RuntimeException(sprintf('Logger class "%s" must implement %s.', $loggerClass, LoggerInterface::class));
+        }
+
+        $this->logger = $logger;
+    }
+
+    public function getLogger(): LoggerInterface {
+        return $this->logger;
+    }
+
+    /**
+     * Replaces the framework logger. Call before createServer(): the event handlers and the
+     * cyclic jobs take the logger when the workers start.
+     */
+    public function setLogger(LoggerInterface $logger): void {
+        $this->logger = $logger;
+        $this->configBuilder->setLogger($logger);
     }
 
     protected function initializeWorkerDispatcher(): void {
@@ -93,26 +156,26 @@ class Application {
         }
 
         if (!class_exists($dispatcherClass)) {
-            error_log("[SwooleApp] Класс диспатчера {$dispatcherClass} не найден");
+            $this->logger->error("[SwooleApp] Класс диспатчера {$dispatcherClass} не найден");
             return;
         }
 
         $dispatcherInstance = new $dispatcherClass();
 
         if (!$dispatcherInstance instanceof DispatcherInterface) {
-            error_log("[SwooleApp] Класс {$dispatcherClass} должен реализовать DispatcherInterface");
+            $this->logger->error("[SwooleApp] Класс {$dispatcherClass} должен реализовать DispatcherInterface");
             return;
         }
 
         $this->dispatcher = $dispatcherInstance;
-        error_log("[SwooleApp] Загружен пользовательский диспатчер: {$dispatcherClass}");
+        $this->logger->info("[SwooleApp] Загружен пользовательский диспатчер: {$dispatcherClass}");
     }
 
     private function initializeEventHandlers(): void
     {
         $builder = new SwooleEventHandlersBuilder($this->config);
         $this->eventHandlersRegistry = $builder->build();
-        $this->eventHandlerExecutor = new EventHandlerExecutor($this, $this->eventHandlersRegistry);
+        $this->eventHandlerExecutor = new EventHandlerExecutor($this, $this->eventHandlersRegistry, $this->logger);
     }
 
     public static function getInstance(): ?Application
@@ -152,6 +215,8 @@ class Application {
 
         // Обработчик старта воркера с детализацией типа
         $this->server->on("workerStart", function (Server $server, int $workerId) use ($app) {
+            $app->stopSignal = new StopSignal();
+
             $context = EventContext::forWorkerStart($server, $workerId);
             $context->setEventName('workerStart');
 
@@ -161,14 +226,31 @@ class Application {
             $isTaskWorker = $server->taskworker;
             $processType = $isTaskWorker ? 'task_worker' : 'worker';
 
-            echo "Process started: type={$processType}, workerId={$workerId}\n";
+            $app->logger->info("Process started: type={$processType}, workerId={$workerId}");
 
             if (!$isTaskWorker) {
                 $app->initCyclicJobsWithWorker($server, $workerId);
-            } else {
-                echo "Process type {$processType} - skipping cyclic jobs.\n";
+                $app->startWorkerCoroutines($server);
             }
 
+            $app->eventHandlerExecutor->executeAfterHandlers($server, $context);
+        });
+
+        // Воркер начал выходить: фоновые корутины должны завершиться, пока работает event loop.
+        // Без этого спящие корутины держат воркер до max_wait_time ("all coroutines are asleep - deadlock").
+        $this->server->on("workerExit", function (Server $server, int $workerId) use ($app) {
+            $alreadyStopping = $app->stopSignal?->isStopping() ?? false;
+            $app->stopSignal?->stop();
+            $app->shutdownCyclicJobs();
+
+            if ($alreadyStopping) {
+                // Swoole вызывает workerExit повторно, пока остаются корутины; обработчики — один раз.
+                return;
+            }
+
+            $context = EventContext::forWorkerExit($server, $workerId);
+            $context->setEventName('workerExit');
+            $app->eventHandlerExecutor->executeBeforeHandlers($server, $context);
             $app->eventHandlerExecutor->executeAfterHandlers($server, $context);
         });
 
@@ -183,7 +265,8 @@ class Application {
             $isTaskWorker = $server->taskworker;
             $processType = $isTaskWorker ? 'task_worker' : 'worker';
 
-            echo "Process stopping: type={$processType}, workerId={$workerId}\n";
+            $app->logger->info("Process stopping: type={$processType}, workerId={$workerId}");
+            $app->stopSignal?->stop();
             $app->shutdownCyclicJobs();
 
             $app->eventHandlerExecutor->executeAfterHandlers($server, $context);
@@ -204,20 +287,18 @@ class Application {
             $app->eventHandlerExecutor->executeAfterHandlers($this->server, $context);
         });
 
-        // Обработчик задач
-        $this->server->on('task', function (Server $server, $taskId, $reactorId, $data) use ($app) {
-            $context = EventContext::forTask($server, $taskId, $reactorId, $data);
-            $context->setEventName('task');
-
-            $app->eventHandlerExecutor->executeBeforeHandlers($server, $context);
-
-            $result = $app->taskExecute($server, $taskId, $reactorId, $data);
-
-            $context->setTaskResult($result);
-            $app->eventHandlerExecutor->executeAfterHandlers($server, $context);
-
-            return $result;
-        });
+        // Обработчик задач. С task_enable_coroutine Swoole передаёт объект Task, а результат
+        // нужно отдать через $task->finish(): возвращаемое значение в этом режиме теряется.
+        if (!empty($this->server->setting['task_enable_coroutine'])) {
+            $this->server->on('task', function (Server $server, \Swoole\Server\Task $task) use ($app) {
+                $result = $app->handleTask($server, $task->id, $task->worker_id, $task->data);
+                $task->finish($result);
+            });
+        } else {
+            $this->server->on('task', function (Server $server, int $taskId, int $reactorId, mixed $data) use ($app) {
+                return $app->handleTask($server, $taskId, $reactorId, $data);
+            });
+        }
 
         // Обработчик connect
         $this->server->on("connect", function (Server $server, int $fd, int $reactorId) use ($app) {
@@ -240,35 +321,23 @@ class Application {
         });
     }
 
-
-
     /**
-     * @deprecated 0.3.0 Будет удален в версии 0.4.0
+     * Runs a task with the "task" event handlers around it.
      */
-    public function initCyclicJobs(Server $server): void {
-        $trace = debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS, 2);
-        $caller = $trace[1] ?? null;
+    private function handleTask(Server $server, int $taskId, int $reactorId, mixed $data): TaskResulted {
+        $context = EventContext::forTask($server, $taskId, $reactorId, $data);
+        $context->setEventName('task');
 
-        $errorMsg = sprintf(
-            "\n========== ОШИБКА МИГРАЦИИ SwooleApp ==========\n" .
-            "В версии 0.3.0 изменен API циклических задач.\n\n" .
-            "Было (устарело):\n" .
-            "  \$http->on(\"start\", function(\$http) use (\$app) {\n" .
-            "      \$app->initCyclicJobs(\$http);\n" .
-            "  });\n\n" .
-            "Стало (новый API):\n" .
-            "  // Создаем сервер через Application\n" .
-            "  \$http = \$app->createServer('0.0.0.0', 9501);\n" .
-            "  \$http->start();\n\n" .
-            "Все обработчики регистрируются автоматически!\n" .
-            "Место вызова: %s:%d\n" .
-            "============================================\n",
-            $caller['file'] ?? 'unknown',
-            $caller['line'] ?? 0
-        );
+        $this->eventHandlerExecutor->executeBeforeHandlers($server, $context);
 
-        error_log($errorMsg);
-        throw new \RuntimeException($errorMsg);
+        $result = $data instanceof TaskDataInterface
+            ? $this->taskExecute($server, $taskId, $reactorId, $data)
+            : new TaskResulted('Task data must implement ' . TaskDataInterface::class, false);
+
+        $context->setTaskResult($result);
+        $this->eventHandlerExecutor->executeAfterHandlers($server, $context);
+
+        return $result;
     }
 
     /**
@@ -277,7 +346,7 @@ class Application {
     public function initCyclicJobsWithWorker(Server $server, int $workerId): void {
         // Проверяем, что это HTTP воркер
         if ($server->taskworker) {
-            error_log(sprintf(
+            $this->logger->warning(sprintf(
                 "[Worker %d] Попытка запустить циклические задачи в task-воркере - игнорируется",
                 $workerId
             ));
@@ -295,7 +364,9 @@ class Application {
             $listCyclicJobs,
             $this->config,
             $workerId,
-            $server
+            $server,
+            $this->getStopSignal(),
+            $this->logger,
         );
 
         $this->cyclicJobOrchestrator->start();
@@ -312,11 +383,114 @@ class Application {
     }
 
     /**
+     * The stop signal of the current worker. Background loops sleep with `$stop->sleep()` so the
+     * worker can exit as soon as it is asked to. Outside a worker a fresh, never stopped signal
+     * is returned.
+     */
+    public function getStopSignal(): StopSignal {
+        return $this->stopSignal ??= new StopSignal();
+    }
+
+    /**
+     * Registers a long-running coroutine started in every HTTP worker after workerStart.
+     * Call before createServer(). The coroutine must return soon after the stop signal is set.
+     *
+     * @param WorkerCoroutineInterface|callable(StopSignal, Application, Server): void $coroutine
+     */
+    public function addWorkerCoroutine(WorkerCoroutineInterface|callable $coroutine): void {
+        $this->workerCoroutines[] = $coroutine;
+    }
+
+    /**
+     * Coroutines from the `workerCoroutines` config key: classes implementing
+     * WorkerCoroutineInterface with a constructor without required arguments.
+     */
+    private function initializeWorkerCoroutines(): void {
+        $classes = $this->config->getConfigFromKey(ApplicationConstants::APP_WORKER_COROUTINES_CONFIG_NAME);
+        if (empty($classes)) {
+            return;
+        }
+        if (!is_array($classes)) {
+            throw new \RuntimeException('workerCoroutines must be a list of class names.');
+        }
+
+        foreach ($classes as $class) {
+            if (!is_string($class) || !Utilities::classImplementInterface($class, WorkerCoroutineInterface::class)) {
+                throw new \RuntimeException(sprintf(
+                    'Worker coroutine "%s" must be a class implementing %s.',
+                    is_string($class) ? $class : get_debug_type($class),
+                    WorkerCoroutineInterface::class,
+                ));
+            }
+            $instance = new $class();
+            if ($instance instanceof WorkerCoroutineInterface) {
+                $this->workerCoroutines[] = $instance;
+            }
+        }
+    }
+
+    private function startWorkerCoroutines(Server $server): void {
+        $stop = $this->getStopSignal();
+
+        foreach ($this->workerCoroutines as $coroutine) {
+            Coroutine::create(function () use ($coroutine, $stop, $server): void {
+                try {
+                    if ($coroutine instanceof WorkerCoroutineInterface) {
+                        $coroutine->run($stop, $this, $server);
+                    } else {
+                        $coroutine($stop, $this, $server);
+                    }
+                } catch (\Throwable $e) {
+                    $this->logger->error(sprintf(
+                        'Worker coroutine %s failed: %s',
+                        is_object($coroutine) ? $coroutine::class : 'callable',
+                        $e->getMessage(),
+                    ), ['exception' => $e]);
+                }
+            });
+        }
+    }
+
+    /**
      * Инициализация маршрутов
      */
     private function initializeRoutes(?RoutesCollectionBuilder $routesCollectionBuilder): void {
-        $routeBuilder = $routesCollectionBuilder ?? new RoutesCollectionBuilder($this->config);
-        $this->routesCollection = $routeBuilder->buildRoutesCollection();
+        $this->routesCollectionBuilder = $routesCollectionBuilder ?? new RoutesCollectionBuilder($this->config);
+        $this->routesCollection = $this->routesCollectionBuilder->buildRoutesCollection();
+    }
+
+    /**
+     * Request handler from the `requestHandler` config key.
+     */
+    private function initializeRequestHandler(): void {
+        $handlerClass = $this->config->getConfigFromKey(ApplicationConstants::APP_REQUEST_HANDLER_CONFIG_NAME);
+        if ($handlerClass === null || $handlerClass === '') {
+            return;
+        }
+
+        if (!is_string($handlerClass) || !Utilities::classImplementInterface($handlerClass, RequestHandlerInterface::class)) {
+            throw new \RuntimeException(sprintf(
+                'Request handler "%s" must be a class implementing %s.',
+                is_string($handlerClass) ? $handlerClass : get_debug_type($handlerClass),
+                RequestHandlerInterface::class,
+            ));
+        }
+
+        $handler = new $handlerClass();
+        if ($handler instanceof RequestHandlerInterface) {
+            $this->requestHandler = $handler;
+        }
+    }
+
+    /**
+     * Handles every request with the given handler instead of the router. Call before the server starts.
+     */
+    public function setRequestHandler(?RequestHandlerInterface $requestHandler): void {
+        $this->requestHandler = $requestHandler;
+    }
+
+    public function getRequestHandler(): ?RequestHandlerInterface {
+        return $this->requestHandler;
     }
 
     /**
@@ -325,7 +499,8 @@ class Application {
      */
     private function initializeConnectionPools(): void {
         $this->connectionPools = PoolRegistry::fromConfig(
-            $this->config->getConfigFromKey(ApplicationConstants::APP_CONNECTION_POOLS_CONFIG_NAME)
+            $this->config->getConfigFromKey(ApplicationConstants::APP_CONNECTION_POOLS_CONFIG_NAME),
+            $this->logger,
         );
     }
 
@@ -340,6 +515,8 @@ class Application {
      * Инициализация контейнера состояния
      */
     private function initializeStateContainer(): void {
+        $this->stateContainer = new StateContainerWrapper(new \stdClass());
+
         $stateContainerInit = $this->config->getConfigFromKey(ApplicationConstants::APP_STATE_CONTAINER_INITIATION_CONFIG_NAME) ?? [];
         if (empty($stateContainerInit)) {
             return;
@@ -348,7 +525,7 @@ class Application {
         $stateContainer = new \stdClass();
         foreach ($stateContainerInit as $initiatorClass) {
             if (!Utilities::classImplementInterface($initiatorClass, StateContainerInitiationInterface::class)) {
-                error_log("Skipping invalid state initiator: {$initiatorClass}");
+                $this->logger->warning("Skipping invalid state initiator: {$initiatorClass}");
                 continue;
             }
 
@@ -402,13 +579,17 @@ class Application {
      * Выполнение HTTP запроса
      */
     public function execute(\Swoole\Http\Request $request, \Swoole\Http\Response $response, Server $server): void {
-        $Route_builder = new RoutesCollectionBuilder($this->config);
-        $itemRouteCollection = $Route_builder->searchInRoute($request, $this->routesCollection);
+        if ($this->requestHandler !== null) {
+            $this->requestHandler->handle($request, $response, $this, $server);
+            return;
+        }
+
+        $itemRouteCollection = $this->routesCollectionBuilder->searchInRoute($request, $this->routesCollection);
 
         if (empty($itemRouteCollection)) {
             $controller = (new NotFoundControllerBuilder($request, $response, $this->config))->build();
         } else {
-            $controller = $Route_builder->getController($itemRouteCollection, $request, $response);
+            $controller = $this->routesCollectionBuilder->getController($itemRouteCollection, $request, $response);
         }
 
         $controller->setApplication($this, $server);
@@ -449,7 +630,7 @@ class Application {
             return $taskExecutor->execute();
         } catch (\Throwable $e) {
             if ($this->config->getConfigFromKey('APP_DEBUG')) {
-                error_log("Task execution failed: " . $e->getMessage());
+                $this->logger->error("Task execution failed: " . $e->getMessage(), ['exception' => $e]);
             }
 
             $errorDetails = $this->config->getConfigFromKey('APP_DEBUG')

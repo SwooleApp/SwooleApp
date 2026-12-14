@@ -13,16 +13,19 @@
     * [Server Configuration](#server-configuration)
         * [Server Mode](#server-mode)
         * [Server Host and Port](#server-host-and-port)
+        * [Defaults Set by SwooleApp](#defaults-set-by-swooleapp)
     * [Configuration Validation](#configuration-validation)
 * [Task](#task)
     * [Methods:](#methods-)
         * [task](#task-1)
         * [taskwait](#taskwait)
+    * [Coroutine Tasks](#coroutine-tasks)
 * [BasicTaskData](#basictaskdata)
     * [Parameters](#parameters)
 * [TaskResulted](#taskresulted)
     * [Properties:](#properties-)
 * [Cyclic Job](#cyclic-job)
+    * [Stopping Cyclic Jobs](#stopping-cyclic-jobs)
 * [Middleware](#middleware)
     * [Global Middleware](#global-middleware)
     * [Controller-specific Middleware](#controller-specific-middleware)
@@ -51,6 +54,9 @@
     * [Using a Connection](#using-a-connection)
     * [Your Own Connection Factory](#your-own-connection-factory)
     * [Errors](#errors)
+* [Worker Coroutines](#worker-coroutines)
+* [Request Handler](#request-handler)
+* [Logging](#logging)
 <!-- TOC -->
 
 
@@ -141,7 +147,9 @@ object(stdClass) {
 
 **Priority order:**
 1. Variables from `.env` file are loaded first
-2. Environment variables from `$_ENV` or passed to constructor override `.env` values
+2. Environment variables of the process (`getenv()` and `$_ENV`, `$_ENV` wins) or passed to constructor override `.env` values
+
+The process environment is read with `getenv()` as well, so variables set by Docker work without `variables_order = "EGPCS"` in php.ini.
 
 This allows you to define default values in `.env` file and override them via Docker or system environment variables.
 ```
@@ -257,6 +265,26 @@ Or via config.json:
 
 For full list of parameters, see [Swoole Documentation](https://wiki.swoole.com/ru/#/server/setting)
 
+#### Defaults Set by SwooleApp
+
+SwooleApp sets these Swoole settings unless your config sets them:
+
+| Setting | Default | Why |
+|---|---|---|
+| `hook_flags` | `SWOOLE_HOOK_ALL` | Blocking I/O (PDO, phpredis, curl, sockets, `sleep`) switches coroutines instead of stopping the worker. Swoole's own default is `0` |
+| `reload_async` | `true` | A stopping worker calls `workerExit` and lets running coroutines finish |
+| `max_wait_time` | `10` | Seconds a stopping worker waits for its coroutines before it is killed |
+
+`hook_flags` accepts an integer or the names of the Swoole constants joined with `|`, which is handy in JSON and environment variables:
+
+```json
+{ "SWOOLE": { "hook_flags": "SWOOLE_HOOK_ALL|SWOOLE_HOOK_CURL" } }
+```
+
+Set `"hook_flags": 0` to turn the hooks off. In Swoole 6 `SWOOLE_HOOK_ALL` includes `SWOOLE_HOOK_NATIVE_CURL`; `SWOOLE_HOOK_CURL` is a separate, older curl hook.
+
+`max_request` is not set: Swoole's default `0` never restarts a worker. If you set it, a worker restarts after that many requests; with `reload_async` the restart is graceful, background coroutines get the stop signal and pools close their connections.
+
 #### Complete Configuration Example
 
 See `config.json.example` for a complete configuration file with all application and Swoole server parameters.
@@ -326,6 +354,12 @@ $timeout: Timeout period for task completion in seconds. If the timeout is reach
 $dstWorkerId: Worker process ID. If not provided, Swoole server will choose a random and unoccupied worker process for you.
 
 $result: The result of the task execution, should be an instance of the TaskResulted class. Learn more here.
+
+### Coroutine Tasks
+
+With `"task_enable_coroutine": true` Swoole runs every task in a coroutine and passes a `Swoole\Server\Task` object instead of the task arguments. SwooleApp registers the matching handler itself and sends the `TaskResulted` back with `$task->finish()`, so `task()` and `taskwait()` work the same in both modes. In coroutine mode a task executor may use coroutine I/O (`Coroutine::sleep`, hooked PDO or Redis) without blocking other tasks of the same task worker.
+
+[Connection pools](#connection-pools) are not available in task executors.
 
 ## BasicTaskData
 The BasicTaskData class is a part of Sidalex\SwooleApp framework and can be found in the Classes\Tasks\Data directory. It is used for creating task data to be executed by Swoole Task Worker.
@@ -447,6 +481,10 @@ getTimeSleepSecond - returns the time in seconds at which the runJob method will
 runJob - a method that contains the useful payload in terms of business logic. This is the code that contains the main business logic that should be executed cyclically.
 
 
+
+### Stopping Cyclic Jobs
+
+The orchestrator sleeps between runs with the worker's [stop signal](#worker-coroutines). When the worker exits (shutdown, reload, `max_request`), the sleeps end at once and the job coroutines return, so the worker does not hang until `max_wait_time`. A run that is in progress is finished, not interrupted. `startupSleep` may be `0`.
 
 ## Middleware
 
@@ -580,6 +618,8 @@ class TestController extends AbstractController
 {
 ```
 It is critically important that the attribute be specified first for this class.
+
+A route matches only a path with the same number of segments: `/api/{v1}/items` answers `/api/v2/items` and `/api/v2/items/`, but not `/api/v2/items/42` or `/api/v2`. A trailing slash is ignored.
 
 If no suitable controller is found, the NotFoundController will be called.
 
@@ -760,6 +800,7 @@ Available events for interception:
 | Event | Description | Worker Type |
 |-------|------------|-------------|
 | `workerStart` | Worker start | HTTP / Task |
+| `workerExit` | Worker begins to exit; the event loop still runs. Called once per worker | HTTP / Task |
 | `workerStop` | Worker stop | HTTP / Task |
 | `request` | Each HTTP request | HTTP |
 | `task` | Async task execution | Task |
@@ -1042,6 +1083,82 @@ An exception thrown by the factory while connecting (for example `PDOException`)
 
 
 
+## Worker Coroutines
+
+A worker coroutine is a long-running loop started in every HTTP worker after `workerStart`: a queue consumer, a cache refresher, an outbox relay. Each one gets the worker's `StopSignal` and must return soon after it is set:
+
+```php
+use Sidalex\SwooleApp\Application;
+use Sidalex\SwooleApp\Classes\Worker\StopSignal;
+use Sidalex\SwooleApp\Classes\Worker\WorkerCoroutineInterface;
+use Swoole\Http\Server;
+
+final class OutboxRelay implements WorkerCoroutineInterface
+{
+    public function run(StopSignal $stop, Application $application, Server $server): void
+    {
+        do {
+            $application->getConnectionPools()->withConnection('db', fn(\PDO $db) => $this->relay($db));
+        } while ($stop->sleep(1.0)); // false as soon as the worker stops
+    }
+}
+```
+
+Register classes in the config or callables in code (before `createServer()`):
+
+```php
+$config->workerCoroutines = [OutboxRelay::class];
+
+$app->addWorkerCoroutine(function (StopSignal $stop, Application $app, Server $server): void {
+    while ($stop->sleep(30.0)) {
+        // ...
+    }
+});
+```
+
+`StopSignal` methods:
+
+| Method | Description |
+|---|---|
+| `sleep(float $seconds): bool` | Sleeps; returns `false` immediately when the worker stops. `0` or less returns `true` at once |
+| `isStopping(): bool` | Whether the worker is stopping |
+| `stop(): void` | Wakes every sleeper; called by the application on `workerExit` and `workerStop` |
+
+`$app->getStopSignal()` returns the signal of the current worker, for loops you start yourself. Do not use `Coroutine::sleep()` for long waits in background loops: a sleeping coroutine keeps a stopping worker alive until `max_wait_time` and ends with "all coroutines are asleep - deadlock". An exception thrown by a worker coroutine is logged; the coroutine is not restarted.
+
+## Request Handler
+
+A request handler receives every HTTP request instead of the router, controllers and global middleware: use it to plug in a PSR-15 stack or another framework.
+
+```php
+use Sidalex\SwooleApp\Classes\Http\RequestHandlerInterface;
+
+final class KernelHandler implements RequestHandlerInterface
+{
+    public function handle(\Swoole\Http\Request $request, \Swoole\Http\Response $response, Application $application, \Swoole\Http\Server $server): void
+    {
+        $response->end('handled');
+    }
+}
+
+$config->requestHandler = KernelHandler::class;   // or
+$app->setRequestHandler(new KernelHandler());       // before the server starts
+```
+
+The `request` event handlers still run before and after it.
+
+## Logging
+
+SwooleApp writes its messages through a PSR-3 logger. By default it is `ErrorLogLogger`, which writes `[SwooleApp] LEVEL: message` lines with `error_log()`. Pass your own logger to the constructor or name its class in the config (the class must have a constructor without required arguments):
+
+```php
+$app = new Application($config, logger: $monolog);
+
+$config->logger = \App\Logging\AppLogger::class;
+```
+
+`$app->getLogger()` returns the logger, `$app->setLogger()` replaces it (call it before `createServer()`). The logger is also given to connection pools and to connection factories that implement `LoggerAwareInterface`.
+
 # swoole-app фреймворк для работы со swoole
 
 <!-- TOC -->
@@ -1054,12 +1171,14 @@ An exception thrown by the factory while connecting (for example `PDOException`)
        * [Хост и порт сервера](#хост-и-порт-сервера)
    * [Валидация конфигурации](#валидация-конфигурации)
 * [Task Задача](#task-задача)
+    * [Задачи в корутинах](#задачи-в-корутинах)
    * [Методы Task:](#методы-task-)
 * [Класс BasicTaskData](#класс-basictaskdata)
 * [Класс TaskResulted](#класс-taskresulted)
    * [Свойства TaskResulted:](#свойства-taskresulted-)
    * [Методы TaskResulted:](#методы-taskresulted-)
 * [Класс Cyclic Job](#класс-cyclic-job)
+    * [Остановка циклических задач](#остановка-циклических-задач)
 * [Middleware](#middleware)
    * [Глобальные Middleware](#глобальные-middleware)
    * [Middleware для контроллеров](#middleware-для-контроллеров)
@@ -1088,6 +1207,9 @@ An exception thrown by the factory while connecting (for example `PDOException`)
     * [Использование соединения](#использование-соединения)
     * [Собственная фабрика соединений](#собственная-фабрика-соединений)
     * [Ошибки](#ошибки)
+* [Фоновые корутины воркера](#фоновые-корутины-воркера)
+* [Обработчик запросов](#обработчик-запросов)
+* [Логирование](#логирование)
 <!-- TOC -->
 
 ## Установка
@@ -1172,7 +1294,9 @@ object(stdClass) {
 
 **Порядок приоритета:**
 1. Переменные из файла `.env` загружаются первыми
-2. Переменные окружения из `$_ENV` или переданные в конструктор переопределяют значения из `.env`
+2. Переменные окружения процесса (`getenv()` и `$_ENV`, при совпадении побеждает `$_ENV`) или переданные в конструктор переопределяют значения из `.env`
+
+Окружение процесса читается и через `getenv()`, поэтому переменные из Docker работают без `variables_order = "EGPCS"` в php.ini.
 
 Это позволяет определить значения по умолчанию в файле `.env` и переопределять их через Docker или системные переменные окружения.
 ```
@@ -1288,6 +1412,26 @@ SWOOLE_APP_SWOOLE__BUFFER_OUTPUT_SIZE=1048576
 
 Полный список параметров см. в [Документации Swoole](https://wiki.swoole.com/ru/#/server/setting)
 
+#### Значения по умолчанию от SwooleApp
+
+Если конфиг их не задаёт, SwooleApp устанавливает такие настройки Swoole:
+
+| Настройка | Значение | Зачем |
+|---|---|---|
+| `hook_flags` | `SWOOLE_HOOK_ALL` | Блокирующий ввод-вывод (PDO, phpredis, curl, сокеты, `sleep`) переключает корутины, а не останавливает воркер. У самого Swoole по умолчанию `0` |
+| `reload_async` | `true` | Останавливающийся воркер вызывает `workerExit` и даёт корутинам завершиться |
+| `max_wait_time` | `10` | Сколько секунд останавливающийся воркер ждёт корутины, прежде чем его убьют |
+
+`hook_flags` принимает число или имена констант Swoole через `|` — это удобно в JSON и переменных окружения:
+
+```json
+{ "SWOOLE": { "hook_flags": "SWOOLE_HOOK_ALL|SWOOLE_HOOK_CURL" } }
+```
+
+`"hook_flags": 0` выключает хуки. В Swoole 6 `SWOOLE_HOOK_ALL` включает `SWOOLE_HOOK_NATIVE_CURL`; `SWOOLE_HOOK_CURL` — отдельный, более старый хук curl.
+
+`max_request` не задаётся: значение Swoole по умолчанию `0` воркер не перезапускает. Если задать его, воркер перезапустится после указанного числа запросов; с `reload_async` перезапуск мягкий: фоновые корутины получают сигнал остановки, пулы закрывают соединения.
+
 #### Полный пример конфигурации
 
 См. `config.json.example` для полного примера конфигурационного файла со всеми параметрами приложения и сервера Swoole.
@@ -1356,6 +1500,12 @@ $timeout: время ожидания завершения задачи в се�
 $dstWorkerId: идентификационный номер рабочего процесса. Если параметр не передан, сервер Swoole выберет для вас случайный и незанятый рабочий процесс.
 
 $result: результат выполнения задачи, должен быть экземпляром класса TaskResulted. Подробнее здесь.
+
+### Задачи в корутинах
+
+С `"task_enable_coroutine": true` Swoole выполняет каждую задачу в корутине и передаёт объект `Swoole\Server\Task` вместо аргументов задачи. SwooleApp сам регистрирует подходящий обработчик и возвращает `TaskResulted` через `$task->finish()`, поэтому `task()` и `taskwait()` работают одинаково в обоих режимах. В режиме корутин исполнитель задачи может использовать корутинный ввод-вывод (`Coroutine::sleep`, PDO или Redis с хуками), не блокируя другие задачи того же task-воркера.
+
+[Пулы соединений](#пулы-соединений) в исполнителях задач недоступны.
 
 ## Класс BasicTaskData
 
@@ -1462,6 +1612,10 @@ class MyCyclicJob implements CyclicJobsInterface
 Метод getTimeSleepSecond возвращает время в секундах, через которое будет выполняться метод runJob периодически.
 
 Метод runJob содержит полезную нагрузку в плане бизнес-логики. Это метод содержит бизнес-логику, которая должна выполняться циклически.
+
+### Остановка циклических задач
+
+Между запусками оркестратор спит через [сигнал остановки](#фоновые-корутины-воркера) воркера. Когда воркер выходит (остановка, reload, `max_request`), ожидание сразу прерывается и корутины задач завершаются, поэтому воркер не висит до `max_wait_time`. Уже начатый запуск доводится до конца, а не прерывается. `startupSleep` может быть `0`.
 
 ## Middleware
 
@@ -1596,6 +1750,8 @@ class TestController extends AbstractController
 {
 ```
 Крайне важно, чтобы сначала был указан атрибут для этого класса.
+
+Маршрут совпадает только с путём из того же числа сегментов: `/api/{v1}/items` отвечает на `/api/v2/items` и `/api/v2/items/`, но не на `/api/v2/items/42` и не на `/api/v2`. Завершающий слэш не учитывается.
 
 Если подходящий контроллер не найден, будет вызван NotFoundController.
 
@@ -1778,6 +1934,7 @@ $flags = $this->application->getStateContainer()->getContainer('featureFlags');
 | Событие | Описание | Тип воркера |
 |--------|----------|-------------|
 | `workerStart` | Запуск воркера | HTTP / Task |
+| `workerExit` | Воркер начал выходить, event loop ещё работает. Вызывается один раз на воркер | HTTP / Task |
 | `workerStop` | Остановка воркера | HTTP / Task |
 | `request` | Каждый HTTP запрос | HTTP |
 | `task` | Выполнение асинхронной задачи | Task |
@@ -2057,3 +2214,79 @@ $app->getConnectionPools()->define('mail', new CallbackConnectionFactory(
 | `PoolUsageException` | Попытка взять соединение вне корутины, использовать пул в другом процессе после fork или вернуть соединение, взятое не из этого пула |
 
 Исключение фабрики при подключении (например, `PDOException`) передаётся вызывающему как есть; место в пуле освобождается.
+
+## Фоновые корутины воркера
+
+Фоновая корутина — долгоживущий цикл, который запускается в каждом HTTP-воркере после `workerStart`: потребитель очереди, обновление кэша, отправка outbox. Каждая получает `StopSignal` воркера и должна вернуться вскоре после того, как он выставлен:
+
+```php
+use Sidalex\SwooleApp\Application;
+use Sidalex\SwooleApp\Classes\Worker\StopSignal;
+use Sidalex\SwooleApp\Classes\Worker\WorkerCoroutineInterface;
+use Swoole\Http\Server;
+
+final class OutboxRelay implements WorkerCoroutineInterface
+{
+    public function run(StopSignal $stop, Application $application, Server $server): void
+    {
+        do {
+            $application->getConnectionPools()->withConnection('db', fn(\PDO $db) => $this->relay($db));
+        } while ($stop->sleep(1.0)); // false, как только воркер останавливается
+    }
+}
+```
+
+Классы регистрируются в конфиге, callable — в коде (до `createServer()`):
+
+```php
+$config->workerCoroutines = [OutboxRelay::class];
+
+$app->addWorkerCoroutine(function (StopSignal $stop, Application $app, Server $server): void {
+    while ($stop->sleep(30.0)) {
+        // ...
+    }
+});
+```
+
+Методы `StopSignal`:
+
+| Метод | Описание |
+|---|---|
+| `sleep(float $seconds): bool` | Спит; сразу возвращает `false`, когда воркер останавливается. При `0` и меньше сразу возвращает `true` |
+| `isStopping(): bool` | Останавливается ли воркер |
+| `stop(): void` | Будит всех спящих; приложение вызывает его на `workerExit` и `workerStop` |
+
+`$app->getStopSignal()` возвращает сигнал текущего воркера — для циклов, которые вы запускаете сами. Не используйте `Coroutine::sleep()` для долгих ожиданий в фоновых циклах: спящая корутина держит останавливающийся воркер до `max_wait_time`, и он завершается с "all coroutines are asleep - deadlock". Исключение из фоновой корутины пишется в лог; корутина не перезапускается.
+
+## Обработчик запросов
+
+Обработчик запросов получает каждый HTTP-запрос вместо маршрутизатора, контроллеров и глобальных middleware — так подключается стек PSR-15 или другой фреймворк.
+
+```php
+use Sidalex\SwooleApp\Classes\Http\RequestHandlerInterface;
+
+final class KernelHandler implements RequestHandlerInterface
+{
+    public function handle(\Swoole\Http\Request $request, \Swoole\Http\Response $response, Application $application, \Swoole\Http\Server $server): void
+    {
+        $response->end('handled');
+    }
+}
+
+$config->requestHandler = KernelHandler::class;   // или
+$app->setRequestHandler(new KernelHandler());       // до старта сервера
+```
+
+Обработчики события `request` по-прежнему вызываются до и после него.
+
+## Логирование
+
+SwooleApp пишет свои сообщения через логгер PSR-3. По умолчанию это `ErrorLogLogger`: строки `[SwooleApp] LEVEL: message` через `error_log()`. Свой логгер передаётся в конструктор или указывается классом в конфиге (у класса должен быть конструктор без обязательных аргументов):
+
+```php
+$app = new Application($config, logger: $monolog);
+
+$config->logger = \App\Logging\AppLogger::class;
+```
+
+`$app->getLogger()` возвращает логгер, `$app->setLogger()` заменяет его (вызывайте до `createServer()`). Логгер также передаётся пулам соединений и фабрикам соединений, реализующим `LoggerAwareInterface`.

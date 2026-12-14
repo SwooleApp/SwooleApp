@@ -141,3 +141,30 @@ final class Co
         });
     }
 }
+
+/**
+ * Keeps the handlers the application registers, so a test can call them without starting the server.
+ * Swoole allows one server object per process, so tests share {@see self::shared()}.
+ */
+final class CallbackCapturingServer extends \Swoole\Http\Server
+{
+    private static ?self $shared = null;
+
+    /** @var array<string, callable> */
+    public array $callbacks = [];
+
+    public static function shared(): self
+    {
+        self::$shared ??= new self('127.0.0.1', 0);
+        self::$shared->callbacks = [];
+
+        return self::$shared;
+    }
+
+    public function on(string $event_name, callable $callback): bool
+    {
+        $this->callbacks[$event_name] = $callback;
+
+        return true;
+    }
+}

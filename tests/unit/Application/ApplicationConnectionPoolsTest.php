@@ -11,6 +11,8 @@ use Sidalex\SwooleApp\Application;
 use Sidalex\SwooleApp\Classes\Pool\Exceptions\PoolConfigException;
 use Sidalex\SwooleApp\Classes\Pool\PoolRegistry;
 use tests\TestData\Pool\Co;
+use tests\TestData\Pool\CallbackCapturingServer;
+use tests\TestData\Pool\CollectingLogger;
 use tests\TestData\Pool\FakeConfigurableFactory;
 
 #[CoversClass(Application::class)]
@@ -76,36 +78,23 @@ final class ApplicationConnectionPoolsTest extends TestCase
     #[RequiresPhpExtension('swoole')]
     public function testWorkerStopClosesThePoolsOfTheWorker(): void
     {
+        $logger = new CollectingLogger();
         $app = new Application($this->config([
             'db' => ['factory' => FakeConfigurableFactory::class],
-        ]));
+        ]), logger: $logger);
         Co::run(fn() => $app->getConnectionPools()->connection('db'));
 
-        $server = new CallbackCapturingServer('127.0.0.1', 0);
+        $server = CallbackCapturingServer::shared();
         (new \ReflectionProperty(Application::class, 'server'))->setValue($app, $server);
         (new \ReflectionMethod(Application::class, 'registerServerHandlers'))->invoke($app);
 
         $workerStop = $server->callbacks['workerStop'] ?? null;
         $this->assertIsCallable($workerStop);
-        $this->expectOutputRegex('/Process stopping: type=worker, workerId=0/');
         $workerStop($server, 0);
+
+        $this->assertContains('Process stopping: type=worker, workerId=0', array_column($logger->records, 'message'));
 
         $this->assertTrue($app->getConnectionPools()->stats()['db']->closed);
     }
 }
 
-/**
- * Keeps the handlers the application registers, so a test can call them without starting the server.
- */
-final class CallbackCapturingServer extends \Swoole\Http\Server
-{
-    /** @var array<string, callable> */
-    public array $callbacks = [];
-
-    public function on(string $event_name, callable $callback): bool
-    {
-        $this->callbacks[$event_name] = $callback;
-
-        return true;
-    }
-}
