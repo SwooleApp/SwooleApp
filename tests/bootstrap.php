@@ -14,3 +14,5 @@ if(!class_exists('\Swoole\Http\Server'))
 {
     require_once './tests/TestData/Swoole/Server.php';
 }
+require_once './tests/TestData/Pool/PoolTestSupport.php';
+require_once './tests/TestData/Server/ServerProcess.php';

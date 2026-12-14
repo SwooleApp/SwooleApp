@@ -10,6 +10,7 @@ class SwooleEventHandlersBuilder
 {
     private const VALID_EVENTS = [
         'workerStart',
+        'workerExit',
         'workerStop',
         'request',
         'task',

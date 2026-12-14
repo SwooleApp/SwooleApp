@@ -13,16 +13,19 @@
     * [Server Configuration](#server-configuration)
         * [Server Mode](#server-mode)
         * [Server Host and Port](#server-host-and-port)
+        * [Defaults Set by SwooleApp](#defaults-set-by-swooleapp)
     * [Configuration Validation](#configuration-validation)
 * [Task](#task)
     * [Methods:](#methods-)
         * [task](#task-1)
         * [taskwait](#taskwait)
+    * [Coroutine Tasks](#coroutine-tasks)
 * [BasicTaskData](#basictaskdata)
     * [Parameters](#parameters)
 * [TaskResulted](#taskresulted)
     * [Properties:](#properties-)
 * [Cyclic Job](#cyclic-job)
+    * [Stopping Cyclic Jobs](#stopping-cyclic-jobs)
 * [Middleware](#middleware)
     * [Global Middleware](#global-middleware)
     * [Controller-specific Middleware](#controller-specific-middleware)
@@ -46,6 +49,14 @@
     * [Priority](#priority)
     * [Error Handling](#error-handling)
     * [Examples](#examples)
+* [Connection Pools](#connection-pools)
+    * [Defining Pools in the Config](#defining-pools-in-the-config)
+    * [Using a Connection](#using-a-connection)
+    * [Your Own Connection Factory](#your-own-connection-factory)
+    * [Errors](#errors)
+* [Worker Coroutines](#worker-coroutines)
+* [Request Handler](#request-handler)
+* [Logging](#logging)
 <!-- TOC -->
 
 
@@ -136,7 +147,9 @@ object(stdClass) {
 
 **Priority order:**
 1. Variables from `.env` file are loaded first
-2. Environment variables from `$_ENV` or passed to constructor override `.env` values
+2. Environment variables of the process (`getenv()` and `$_ENV`, `$_ENV` wins) or passed to constructor override `.env` values
+
+The process environment is read with `getenv()` as well, so variables set by Docker work without `variables_order = "EGPCS"` in php.ini.
 
 This allows you to define default values in `.env` file and override them via Docker or system environment variables.
 ```
@@ -252,6 +265,26 @@ Or via config.json:
 
 For full list of parameters, see [Swoole Documentation](https://wiki.swoole.com/ru/#/server/setting)
 
+#### Defaults Set by SwooleApp
+
+SwooleApp sets these Swoole settings unless your config sets them:
+
+| Setting | Default | Why |
+|---|---|---|
+| `hook_flags` | `SWOOLE_HOOK_ALL` | Blocking I/O (PDO, phpredis, curl, sockets, `sleep`) switches coroutines instead of stopping the worker. Swoole's own default is `0` |
+| `reload_async` | `true` | A stopping worker calls `workerExit` and lets running coroutines finish |
+| `max_wait_time` | `10` | Seconds a stopping worker waits for its coroutines before it is killed |
+
+`hook_flags` accepts an integer or the names of the Swoole constants joined with `|`, which is handy in JSON and environment variables:
+
+```json
+{ "SWOOLE": { "hook_flags": "SWOOLE_HOOK_ALL|SWOOLE_HOOK_CURL" } }
+```
+
+Set `"hook_flags": 0` to turn the hooks off. In Swoole 6 `SWOOLE_HOOK_ALL` includes `SWOOLE_HOOK_NATIVE_CURL`; `SWOOLE_HOOK_CURL` is a separate, older curl hook.
+
+`max_request` is not set: Swoole's default `0` never restarts a worker. If you set it, a worker restarts after that many requests; with `reload_async` the restart is graceful, background coroutines get the stop signal and pools close their connections.
+
 #### Complete Configuration Example
 
 See `config.json.example` for a complete configuration file with all application and Swoole server parameters.
@@ -321,6 +354,12 @@ $timeout: Timeout period for task completion in seconds. If the timeout is reach
 $dstWorkerId: Worker process ID. If not provided, Swoole server will choose a random and unoccupied worker process for you.
 
 $result: The result of the task execution, should be an instance of the TaskResulted class. Learn more here.
+
+### Coroutine Tasks
+
+With `"task_enable_coroutine": true` Swoole runs every task in a coroutine and passes a `Swoole\Server\Task` object instead of the task arguments. SwooleApp registers the matching handler itself and sends the `TaskResulted` back with `$task->finish()`, so `task()` and `taskwait()` work the same in both modes. In coroutine mode a task executor may use coroutine I/O (`Coroutine::sleep`, hooked PDO or Redis) without blocking other tasks of the same task worker.
+
+[Connection pools](#connection-pools) are not available in task executors.
 
 ## BasicTaskData
 The BasicTaskData class is a part of Sidalex\SwooleApp framework and can be found in the Classes\Tasks\Data directory. It is used for creating task data to be executed by Swoole Task Worker.
@@ -442,6 +481,10 @@ getTimeSleepSecond - returns the time in seconds at which the runJob method will
 runJob - a method that contains the useful payload in terms of business logic. This is the code that contains the main business logic that should be executed cyclically.
 
 
+
+### Stopping Cyclic Jobs
+
+The orchestrator sleeps between runs with the worker's [stop signal](#worker-coroutines). When the worker exits (shutdown, reload, `max_request`), the sleeps end at once and the job coroutines return, so the worker does not hang until `max_wait_time`. A run that is in progress is finished, not interrupted. `startupSleep` may be `0`.
 
 ## Middleware
 
@@ -576,6 +619,8 @@ class TestController extends AbstractController
 ```
 It is critically important that the attribute be specified first for this class.
 
+A route matches only a path with the same number of segments: `/api/{v1}/items` answers `/api/v2/items` and `/api/v2/items/`, but not `/api/v2/items/42` or `/api/v2`. A trailing slash is ignored.
+
 If no suitable controller is found, the NotFoundController will be called.
 
 ### uri attribute parameter
@@ -673,6 +718,8 @@ class NotFoundController implements ControllerInterface
 
 State containers provide a way to manage and share application state across different components. They are initialized during application startup and can be accessed throughout the application lifecycle.
 
+> **Do not open connections in a state container.** Initiators run in the master process before the server forks its workers, so a database or Redis connection created there is shared by every worker and breaks under parallel requests. Use [Connection Pools](#connection-pools) instead.
+
 ### Creating a State Container
 To create a new state container:
 Create a class that extends AbstractContainerInitiator or implements StateContainerInitiationInterface
@@ -692,20 +739,16 @@ namespace YourApp\StateContainers;
 use Sidalex\SwooleApp\Classes\Initiation\AbstractContainerInitiator;
 use Sidalex\SwooleApp\Application;
 
-class DatabaseConnectionContainer extends AbstractContainerInitiator
+class FeatureFlagsContainer extends AbstractContainerInitiator
 {
-    protected string $key = 'database';
+    protected string $key = 'featureFlags';
 
     public function init(Application $app): void
     {
-        // Initialize your database connection here
-        $config = $app->getConfig()->getContainer('database_config');
-        
-        $this->result = new \PDO(
-            $config['dsn'],
-            $config['username'],
-            $config['password']
-        );
+        // Load read-only data that every worker can share
+        $path = $app->getConfig()->getConfigFromKey('featureFlagsFile');
+
+        $this->result = json_decode(file_get_contents($path), true, 512, JSON_THROW_ON_ERROR);
     }
 }
 ```
@@ -713,8 +756,7 @@ JSON config:
 ```json
 {
     "StateContainerInitiation": [
-        "YourApp\\StateContainers\\DatabaseConnectionContainer",
-        "YourApp\\StateContainers\\CacheConnectionContainer"
+        "YourApp\\StateContainers\\FeatureFlagsContainer"
     ]
 }
 ```
@@ -724,13 +766,13 @@ State containers can be accessed anywhere you have access to the Application ins
 
 ```php
 // In a controller:
-$db = $this->application->getStateContainer()->getContainer('database');
+$flags = $this->application->getStateContainer()->getContainer('featureFlags');
 
 // In a task executor:
-$db = $this->app->getStateContainer()->getContainer('database');
+$flags = $this->app->getStateContainer()->getContainer('featureFlags');
 
 // In a cyclic job:
-$db = $this->application->getStateContainer()->getContainer('database');
+$flags = $this->application->getStateContainer()->getContainer('featureFlags');
 ```
 ### Best Practices State Containers
 Initialization: State containers are initialized once during application startup. Make sure all required resources are available at this time.
@@ -743,7 +785,7 @@ Process-isolated
 
 Properly synchronized for shared resources
 
-Resource Management: If your container manages resources like database connections, implement proper cleanup in destructor if needed.
+Resource Management: Do not keep database, Redis or other network connections in state containers; use [Connection Pools](#connection-pools), which open connections in every worker after the fork and close them on `workerStop`.
 
 Key Naming: Use descriptive and unique keys for your containers to avoid collisions.
 
@@ -758,6 +800,7 @@ Available events for interception:
 | Event | Description | Worker Type |
 |-------|------------|-------------|
 | `workerStart` | Worker start | HTTP / Task |
+| `workerExit` | Worker begins to exit; the event loop still runs. Called once per worker | HTTP / Task |
 | `workerStop` | Worker stop | HTTP / Task |
 | `request` | Each HTTP request | HTTP |
 | `task` | Async task execution | Task |
@@ -853,7 +896,268 @@ $server = $app->createServer();
 $server->start();
 ```
 
+## Connection Pools
 
+Connection pools give every coroutine its own database or Redis connection and reuse connections between requests.
+
+**Why not one connection in a state container?** State container initiators run in the master process, before the Swoole server forks its workers. A connection opened there is inherited by every worker: several processes write to one socket, responses get mixed up, and parallel requests break. A single connection shared by the coroutines of one worker breaks in the same way. Pools solve both problems:
+
+- a pool is **defined** once (usually in the config), and **created lazily in every process** that uses it. Each worker and task worker opens its own connections, after the fork;
+- a coroutine borrows a connection and **keeps it until the coroutine ends** (one transaction for the whole request), then the connection returns to the pool;
+- a connection returned with an open transaction is rolled back before anyone else gets it.
+
+The pool size, the timeouts and every other limit apply **to each worker process separately**: with `worker_num` = 4 and `size` = 8, a service may open up to 32 connections. Keep the total below the server limit (`max_connections` in PostgreSQL).
+
+### Defining Pools in the Config
+
+```json
+{
+    "connectionPools": {
+        "db": {
+            "factory": "pdo",
+            "dsn": "pgsql:host=postgres;port=5432;dbname=app",
+            "username": "app",
+            "password": "secret",
+            "size": 8,
+            "waitTimeout": 3,
+            "maxIdleTime": 60
+        },
+        "cache": {
+            "factory": "redis",
+            "host": "redis",
+            "port": 6379,
+            "size": 16
+        }
+    }
+}
+```
+
+Every value can be overridden by environment variables, as anywhere in the config. Keep passwords out of `config.json`:
+
+```env
+SWOOLE_APP_connectionPools__db__password=secret
+SWOOLE_APP_connectionPools__db__size=4
+```
+
+Pool options (the same for every factory):
+
+| Option | Default | Meaning |
+|---|---|---|
+| `size` | `8` | Maximum number of connections per worker process |
+| `waitTimeout` | `3` | Seconds to wait for a free connection when all are borrowed; then `PoolTimeoutException` |
+| `maxIdleTime` | `60` | Seconds an idle connection is kept; an older one is closed and replaced. `0` keeps it forever |
+| `maxLifetime` | `0` | Seconds after which a connection is replaced, however busy. `0` keeps it forever |
+
+`factory` is `pdo`, `redis` or the class name of your own factory (see below). Every other key goes to the factory.
+
+**`pdo`** (`PdoConnectionFactory`, any PDO driver):
+
+| Option | Meaning |
+|---|---|
+| `dsn` | Required. PDO DSN |
+| `username`, `password` | Credentials |
+| `attributes` | PDO attributes keyed by the constant name or value: `{"ATTR_TIMEOUT": 5, "ATTR_CASE": "PDO::CASE_LOWER"}`. `ATTR_ERRMODE` defaults to `ERRMODE_EXCEPTION` |
+| `initCommands` | SQL statements run once after connecting, e.g. `["SET search_path TO app"]` |
+| `pingOnBorrow` | `true` runs `SELECT 1` before an idle connection is given out again (default `false`) |
+
+**`redis`** (`RedisConnectionFactory`, requires `ext-redis`):
+
+| Option | Default | Meaning |
+|---|---|---|
+| `host`, `port` | `127.0.0.1`, `6379` | Server address |
+| `timeout` | `1.0` | Connect timeout, seconds |
+| `readTimeout` | `0` | Read timeout, seconds; `0` keeps the phpredis default |
+| `username`, `password` | — | Credentials (`username` for Redis 6 ACL) |
+| `database` | `0` | Database number |
+
+A Redis connection returned inside `MULTI`/`PIPELINE` or with another database selected is closed instead of being reused. Blocking commands (`BLPOP`, `XREAD BLOCK`, `SUBSCRIBE`) hold a connection for the whole wait: give them a separate pool.
+
+An invalid pool definition stops the application at startup with `PoolConfigException`. No connection is opened at startup.
+
+### Using a Connection
+
+```php
+use Sidalex\SwooleApp\Classes\Controllers\AbstractController;
+use Sidalex\SwooleApp\Classes\Controllers\Route;
+
+#[Route(uri: '/api/v1/orders', method: 'POST')]
+class CreateOrderController extends AbstractController
+{
+    public function execute(): \Swoole\Http\Response
+    {
+        $pools = $this->application->getConnectionPools();
+
+        /** @var \PDO $pdo */
+        $pdo = $pools->connection('db');   // the same connection for the rest of this request
+        $pdo->beginTransaction();
+        $pdo->prepare('INSERT INTO orders (number) VALUES (?)')->execute([$this->request->post['number'] ?? '']);
+        $pdo->commit();
+
+        $count = $pools->withConnection('cache', fn (\Redis $redis) => $redis->incr('orders:created'));
+
+        $this->response->end(json_encode(['created' => $count]));
+        return $this->response;
+    }
+}
+```
+
+`PoolRegistry` (`$app->getConnectionPools()`) methods:
+
+| Method | What it does |
+|---|---|
+| `connection(string $name): object` | The connection of the current coroutine. The first call borrows one; later calls in the same coroutine return the same connection. It returns to the pool when the coroutine ends. A child coroutine (`go()`) gets its own |
+| `withConnection(string $name, callable $callback): mixed` | Runs the callback with a connection and returns its result. Joins the coroutine's connection if there is one; otherwise borrows one for the callback and returns it afterwards, also on exception |
+| `release(string $name): void` | Returns the coroutine's connection before the coroutine ends (for example before a slow HTTP call) |
+| `discardConnection(string $name): void` | Closes the coroutine's connection instead of returning it, after a network error. The next `connection()` opens a new one |
+| `pool(string $name): ConnectionPool` | The pool of the current process, for manual `get()`/`put()`/`discard()` |
+| `stats(): array<string, PoolStats>` | `size`, `open`, `idle`, `borrowed`, `waiting`, `closed` of every pool in the current process |
+| `define(string $name, ConnectionFactoryInterface $factory, PoolOptions $options)` | Defines a pool in code instead of the config |
+| `has()`, `getNames()`, `closeAll()` | Introspection; `closeAll()` is called by the application on `workerStop` |
+
+Connections are only available inside a coroutine: in controllers, middleware, cyclic jobs and `workerStart` handlers. Outside a coroutine, `connection()` and `get()` throw `PoolUsageException`. This covers the master process before `start()`, and task executors too: task workers run tasks without a coroutine.
+
+A cyclic job runs in one coroutine that never ends, so `connection()` there would hold the connection forever. Use `withConnection()` for each run of the job instead.
+
+Using `ConnectionPool` directly, always return what you borrow:
+
+```php
+$pool = $app->getConnectionPools()->pool('db');
+$pdo = $pool->get();          // waits up to waitTimeout, then PoolTimeoutException
+try {
+    // ...
+} finally {
+    $pool->put($pdo);         // or $pool->discard($pdo) if the connection is broken
+}
+```
+
+### Your Own Connection Factory
+
+Implement `ConnectionFactoryInterface` to pool any client, or `ConfigurableConnectionFactoryInterface` to describe it in the config:
+
+```php
+use Sidalex\SwooleApp\Classes\Pool\ConfigurableConnectionFactoryInterface;
+
+final class ClickHouseConnectionFactory implements ConfigurableConnectionFactoryInterface
+{
+    public function __construct(private string $url) {}
+
+    public static function fromConfig(array $options): static
+    {
+        return new static((string) ($options['url'] ?? 'http://clickhouse:8123'));
+    }
+
+    public function create(): object { return new ClickHouseClient($this->url); }   // open a connection
+    public function isUsable(object $connection): bool { return $connection->isAlive(); } // before reuse
+    public function reset(object $connection): void {}                                // on return; throw to discard
+    public function close(object $connection): void { $connection->disconnect(); }     // must not throw
+}
+```
+
+```json
+{"connectionPools": {"analytics": {"factory": "App\\Pool\\ClickHouseConnectionFactory", "url": "http://clickhouse:8123", "size": 4}}}
+```
+
+For a quick pool in code, `CallbackConnectionFactory` takes closures:
+
+```php
+$app->getConnectionPools()->define('mail', new CallbackConnectionFactory(
+    create: fn () => new SmtpClient('mail', 25),
+    close: fn (SmtpClient $client) => $client->quit(),
+), new PoolOptions(size: 2));
+```
+
+Define pools in code before `createServer()`, or in a state container initiator (`$app->getConnectionPools()->define(...)`).
+
+### Errors
+
+All exceptions extend `Sidalex\SwooleApp\Classes\Pool\Exceptions\PoolException`:
+
+| Exception | When |
+|---|---|
+| `PoolConfigException` | Invalid pool definition (at startup) or an undefined pool name |
+| `PoolTimeoutException` | Every connection is borrowed and none was returned within `waitTimeout` |
+| `PoolClosedException` | The pool is closed: the worker is stopping |
+| `PoolUsageException` | Borrowing outside a coroutine, using a pool in another process after a fork, returning a connection that was not borrowed from this pool |
+
+An exception thrown by the factory while connecting (for example `PDOException`) is passed to the caller as is; the slot is freed.
+
+
+
+## Worker Coroutines
+
+A worker coroutine is a long-running loop started in every HTTP worker after `workerStart`: a queue consumer, a cache refresher, an outbox relay. Each one gets the worker's `StopSignal` and must return soon after it is set:
+
+```php
+use Sidalex\SwooleApp\Application;
+use Sidalex\SwooleApp\Classes\Worker\StopSignal;
+use Sidalex\SwooleApp\Classes\Worker\WorkerCoroutineInterface;
+use Swoole\Http\Server;
+
+final class OutboxRelay implements WorkerCoroutineInterface
+{
+    public function run(StopSignal $stop, Application $application, Server $server): void
+    {
+        do {
+            $application->getConnectionPools()->withConnection('db', fn(\PDO $db) => $this->relay($db));
+        } while ($stop->sleep(1.0)); // false as soon as the worker stops
+    }
+}
+```
+
+Register classes in the config or callables in code (before `createServer()`):
+
+```php
+$config->workerCoroutines = [OutboxRelay::class];
+
+$app->addWorkerCoroutine(function (StopSignal $stop, Application $app, Server $server): void {
+    while ($stop->sleep(30.0)) {
+        // ...
+    }
+});
+```
+
+`StopSignal` methods:
+
+| Method | Description |
+|---|---|
+| `sleep(float $seconds): bool` | Sleeps; returns `false` immediately when the worker stops. `0` or less returns `true` at once |
+| `isStopping(): bool` | Whether the worker is stopping |
+| `stop(): void` | Wakes every sleeper; called by the application on `workerExit` and `workerStop` |
+
+`$app->getStopSignal()` returns the signal of the current worker, for loops you start yourself. Do not use `Coroutine::sleep()` for long waits in background loops: a sleeping coroutine keeps a stopping worker alive until `max_wait_time` and ends with "all coroutines are asleep - deadlock". An exception thrown by a worker coroutine is logged; the coroutine is not restarted.
+
+## Request Handler
+
+A request handler receives every HTTP request instead of the router, controllers and global middleware: use it to plug in a PSR-15 stack or another framework.
+
+```php
+use Sidalex\SwooleApp\Classes\Http\RequestHandlerInterface;
+
+final class KernelHandler implements RequestHandlerInterface
+{
+    public function handle(\Swoole\Http\Request $request, \Swoole\Http\Response $response, Application $application, \Swoole\Http\Server $server): void
+    {
+        $response->end('handled');
+    }
+}
+
+$config->requestHandler = KernelHandler::class;   // or
+$app->setRequestHandler(new KernelHandler());       // before the server starts
+```
+
+The `request` event handlers still run before and after it.
+
+## Logging
+
+SwooleApp writes its messages through a PSR-3 logger. By default it is `ErrorLogLogger`, which writes `[SwooleApp] LEVEL: message` lines with `error_log()`. Pass your own logger to the constructor or name its class in the config (the class must have a constructor without required arguments):
+
+```php
+$app = new Application($config, logger: $monolog);
+
+$config->logger = \App\Logging\AppLogger::class;
+```
+
+`$app->getLogger()` returns the logger, `$app->setLogger()` replaces it (call it before `createServer()`). The logger is also given to connection pools and to connection factories that implement `LoggerAwareInterface`.
 
 # swoole-app фреймворк для работы со swoole
 
@@ -867,12 +1171,14 @@ $server->start();
        * [Хост и порт сервера](#хост-и-порт-сервера)
    * [Валидация конфигурации](#валидация-конфигурации)
 * [Task Задача](#task-задача)
+    * [Задачи в корутинах](#задачи-в-корутинах)
    * [Методы Task:](#методы-task-)
 * [Класс BasicTaskData](#класс-basictaskdata)
 * [Класс TaskResulted](#класс-taskresulted)
    * [Свойства TaskResulted:](#свойства-taskresulted-)
    * [Методы TaskResulted:](#методы-taskresulted-)
 * [Класс Cyclic Job](#класс-cyclic-job)
+    * [Остановка циклических задач](#остановка-циклических-задач)
 * [Middleware](#middleware)
    * [Глобальные Middleware](#глобальные-middleware)
    * [Middleware для контроллеров](#middleware-для-контроллеров)
@@ -896,6 +1202,14 @@ $server->start();
     * [Приоритет](#приоритет)
     * [Обработка ошибок](#обработка-ошибок)
     * [Примеры](#примеры)
+* [Пулы соединений](#пулы-соединений)
+    * [Описание пулов в конфиге](#описание-пулов-в-конфиге)
+    * [Использование соединения](#использование-соединения)
+    * [Собственная фабрика соединений](#собственная-фабрика-соединений)
+    * [Ошибки](#ошибки)
+* [Фоновые корутины воркера](#фоновые-корутины-воркера)
+* [Обработчик запросов](#обработчик-запросов)
+* [Логирование](#логирование)
 <!-- TOC -->
 
 ## Установка
@@ -980,7 +1294,9 @@ object(stdClass) {
 
 **Порядок приоритета:**
 1. Переменные из файла `.env` загружаются первыми
-2. Переменные окружения из `$_ENV` или переданные в конструктор переопределяют значения из `.env`
+2. Переменные окружения процесса (`getenv()` и `$_ENV`, при совпадении побеждает `$_ENV`) или переданные в конструктор переопределяют значения из `.env`
+
+Окружение процесса читается и через `getenv()`, поэтому переменные из Docker работают без `variables_order = "EGPCS"` в php.ini.
 
 Это позволяет определить значения по умолчанию в файле `.env` и переопределять их через Docker или системные переменные окружения.
 ```
@@ -1096,6 +1412,26 @@ SWOOLE_APP_SWOOLE__BUFFER_OUTPUT_SIZE=1048576
 
 Полный список параметров см. в [Документации Swoole](https://wiki.swoole.com/ru/#/server/setting)
 
+#### Значения по умолчанию от SwooleApp
+
+Если конфиг их не задаёт, SwooleApp устанавливает такие настройки Swoole:
+
+| Настройка | Значение | Зачем |
+|---|---|---|
+| `hook_flags` | `SWOOLE_HOOK_ALL` | Блокирующий ввод-вывод (PDO, phpredis, curl, сокеты, `sleep`) переключает корутины, а не останавливает воркер. У самого Swoole по умолчанию `0` |
+| `reload_async` | `true` | Останавливающийся воркер вызывает `workerExit` и даёт корутинам завершиться |
+| `max_wait_time` | `10` | Сколько секунд останавливающийся воркер ждёт корутины, прежде чем его убьют |
+
+`hook_flags` принимает число или имена констант Swoole через `|` — это удобно в JSON и переменных окружения:
+
+```json
+{ "SWOOLE": { "hook_flags": "SWOOLE_HOOK_ALL|SWOOLE_HOOK_CURL" } }
+```
+
+`"hook_flags": 0` выключает хуки. В Swoole 6 `SWOOLE_HOOK_ALL` включает `SWOOLE_HOOK_NATIVE_CURL`; `SWOOLE_HOOK_CURL` — отдельный, более старый хук curl.
+
+`max_request` не задаётся: значение Swoole по умолчанию `0` воркер не перезапускает. Если задать его, воркер перезапустится после указанного числа запросов; с `reload_async` перезапуск мягкий: фоновые корутины получают сигнал остановки, пулы закрывают соединения.
+
 #### Полный пример конфигурации
 
 См. `config.json.example` для полного примера конфигурационного файла со всеми параметрами приложения и сервера Swoole.
@@ -1164,6 +1500,12 @@ $timeout: время ожидания завершения задачи в се�
 $dstWorkerId: идентификационный номер рабочего процесса. Если параметр не передан, сервер Swoole выберет для вас случайный и незанятый рабочий процесс.
 
 $result: результат выполнения задачи, должен быть экземпляром класса TaskResulted. Подробнее здесь.
+
+### Задачи в корутинах
+
+С `"task_enable_coroutine": true` Swoole выполняет каждую задачу в корутине и передаёт объект `Swoole\Server\Task` вместо аргументов задачи. SwooleApp сам регистрирует подходящий обработчик и возвращает `TaskResulted` через `$task->finish()`, поэтому `task()` и `taskwait()` работают одинаково в обоих режимах. В режиме корутин исполнитель задачи может использовать корутинный ввод-вывод (`Coroutine::sleep`, PDO или Redis с хуками), не блокируя другие задачи того же task-воркера.
+
+[Пулы соединений](#пулы-соединений) в исполнителях задач недоступны.
 
 ## Класс BasicTaskData
 
@@ -1270,6 +1612,10 @@ class MyCyclicJob implements CyclicJobsInterface
 Метод getTimeSleepSecond возвращает время в секундах, через которое будет выполняться метод runJob периодически.
 
 Метод runJob содержит полезную нагрузку в плане бизнес-логики. Это метод содержит бизнес-логику, которая должна выполняться циклически.
+
+### Остановка циклических задач
+
+Между запусками оркестратор спит через [сигнал остановки](#фоновые-корутины-воркера) воркера. Когда воркер выходит (остановка, reload, `max_request`), ожидание сразу прерывается и корутины задач завершаются, поэтому воркер не висит до `max_wait_time`. Уже начатый запуск доводится до конца, а не прерывается. `startupSleep` может быть `0`.
 
 ## Middleware
 
@@ -1405,6 +1751,8 @@ class TestController extends AbstractController
 ```
 Крайне важно, чтобы сначала был указан атрибут для этого класса.
 
+Маршрут совпадает только с путём из того же числа сегментов: `/api/{v1}/items` отвечает на `/api/v2/items` и `/api/v2/items/`, но не на `/api/v2/items/42` и не на `/api/v2`. Завершающий слэш не учитывается.
+
 Если подходящий контроллер не найден, будет вызван NotFoundController.
 
 ### uri атрибутивный параметр
@@ -1503,6 +1851,8 @@ class NotFoundController implements ControllerInterface
 
 Контейнеры состояний предоставляют способ управления и совместного использования состояния приложения между различными компонентами. Они инициализируются во время запуска приложения и могут быть доступны на протяжении всего жизненного цикла приложения.
 
+> **Не открывайте соединения в контейнере состояний.** Инициаторы выполняются в master-процессе до того, как сервер создаст воркеры, поэтому созданное там соединение с базой данных или Redis разделяют все воркеры, и оно ломается при параллельных запросах. Используйте [пулы соединений](#пулы-соединений).
+
 ### Создание контейнера состояний
 Чтобы создать новый контейнер состояний:
 Создайте класс, который расширяет AbstractContainerInitiator или реализует StateContainerInitiationInterface
@@ -1523,30 +1873,25 @@ use Sidalex\SwooleApp\Classes\Initiation\AbstractContainerInitiator;
 
 use Sidalex\SwooleApp\Application;
 
-class DatabaseConnectionContainer extends AbstractContainerInitiator
+class FeatureFlagsContainer extends AbstractContainerInitiator
 {
-protected string $key = 'database';
+    protected string $key = 'featureFlags';
 
-public function init(Application $app): void
-{
-// Инициализируйте здесь подключение к базе данных
-$config = $app->getConfig()->getContainer('database_config');
+    public function init(Application $app): void
+    {
+        // Загрузите данные только для чтения, которые могут разделять все воркеры
+        $path = $app->getConfig()->getConfigFromKey('featureFlagsFile');
 
-$this->result = new \PDO(
-$config['dsn'],
-$config['username'],
-$config['password']
-);
-}
+        $this->result = json_decode(file_get_contents($path), true, 512, JSON_THROW_ON_ERROR);
+    }
 }
 ```
 Конфигурация JSON:
 ```json
 {
-"StateContainerInitiation": [
-"YourApp\\StateContainers\\DatabaseConnectionContainer",
-"YourApp\\StateContainers\\CacheConnectionContainer"
-]
+    "StateContainerInitiation": [
+        "YourApp\\StateContainers\\FeatureFlagsContainer"
+    ]
 }
 ```
 
@@ -1555,13 +1900,13 @@ $config['password']
 
 ```php
 // В контроллере:
-$db = $this->application->getStateContainer()->getContainer('database');
+$flags = $this->application->getStateContainer()->getContainer('featureFlags');
 
 // В исполнителе задач:
-$db = $this->app->getStateContainer()->getContainer('database');
+$flags = $this->app->getStateContainer()->getContainer('featureFlags');
 
 // В циклическом задании:
-$db = $this->application->getStateContainer()->getContainer('database');
+$flags = $this->application->getStateContainer()->getContainer('featureFlags');
 ```
 ### Лучшие практики использования Контейнеров состояний
 Инициализация: Контейнеры состояний инициализируются один раз во время запуска приложения. Убедитесь, что все необходимые ресурсы доступны в это время.
@@ -1574,7 +1919,7 @@ $db = $this->application->getStateContainer()->getContainer('database');
 
 Правильно синхронизированы для общих ресурсов
 
-Управление ресурсами: Если ваш контейнер управляет ресурсами, такими как подключения к базе данных, при необходимости реализуйте надлежащую очистку в деструкторе.
+Управление ресурсами: Не храните в контейнерах состояний соединения с базой данных, Redis и другими сетевыми сервисами; используйте [пулы соединений](#пулы-соединений): они открывают соединения в каждом воркере после fork и закрывают их на `workerStop`.
 
 Именование ключей: Используйте описательные и уникальные ключи для ваших контейнеров, чтобы избежать конфликтов.
 
@@ -1589,6 +1934,7 @@ $db = $this->application->getStateContainer()->getContainer('database');
 | Событие | Описание | Тип воркера |
 |--------|----------|-------------|
 | `workerStart` | Запуск воркера | HTTP / Task |
+| `workerExit` | Воркер начал выходить, event loop ещё работает. Вызывается один раз на воркер | HTTP / Task |
 | `workerStop` | Остановка воркера | HTTP / Task |
 | `request` | Каждый HTTP запрос | HTTP |
 | `task` | Выполнение асинхронной задачи | Task |
@@ -1683,3 +2029,264 @@ $app = new \Sidalex\SwooleApp\Application($config);
 $server = $app->createServer();
 $server->start();
 ```
+
+## Пулы соединений
+
+Пулы соединений дают каждой корутине собственное соединение с базой данных или Redis и переиспользуют соединения между запросами.
+
+**Почему не одно соединение в контейнере состояний?** Инициаторы контейнеров состояний выполняются в master-процессе, до того как сервер Swoole создаст воркеры (fork). Открытое там соединение наследуют все воркеры: несколько процессов пишут в один сокет, ответы перемешиваются, параллельные запросы ломаются. Так же ломается одно соединение, общее для корутин одного воркера. Пулы решают обе проблемы:
+
+- пул **описывается** один раз (обычно в конфиге), а **создаётся лениво в каждом процессе**, который его использует. Каждый воркер и task-воркер открывает свои соединения после fork;
+- корутина берёт соединение и **держит его до своего завершения** (одна транзакция на весь запрос), после чего соединение возвращается в пул;
+- соединение, возвращённое с открытой транзакцией, откатывается до того, как его получит кто-то другой.
+
+Размер пула, таймауты и остальные ограничения действуют **для каждого процесса-воркера отдельно**: при `worker_num` = 4 и `size` = 8 сервис может открыть до 32 соединений. Сумма должна оставаться ниже лимита сервера (`max_connections` в PostgreSQL).
+
+### Описание пулов в конфиге
+
+```json
+{
+    "connectionPools": {
+        "db": {
+            "factory": "pdo",
+            "dsn": "pgsql:host=postgres;port=5432;dbname=app",
+            "username": "app",
+            "password": "secret",
+            "size": 8,
+            "waitTimeout": 3,
+            "maxIdleTime": 60
+        },
+        "cache": {
+            "factory": "redis",
+            "host": "redis",
+            "port": 6379,
+            "size": 16
+        }
+    }
+}
+```
+
+Любое значение переопределяется переменными окружения, как и везде в конфиге. Пароли лучше не хранить в `config.json`:
+
+```env
+SWOOLE_APP_connectionPools__db__password=secret
+SWOOLE_APP_connectionPools__db__size=4
+```
+
+Параметры пула (одинаковые для всех фабрик):
+
+| Параметр | По умолчанию | Значение |
+|---|---|---|
+| `size` | `8` | Максимум соединений на один процесс-воркер |
+| `waitTimeout` | `3` | Сколько секунд ждать свободное соединение, когда заняты все; затем `PoolTimeoutException` |
+| `maxIdleTime` | `60` | Сколько секунд хранится простаивающее соединение; более старое закрывается и заменяется. `0` — без ограничения |
+| `maxLifetime` | `0` | Через сколько секунд соединение заменяется независимо от нагрузки. `0` — без ограничения |
+
+`factory` — `pdo`, `redis` или имя класса собственной фабрики (см. ниже). Остальные ключи передаются фабрике.
+
+**`pdo`** (`PdoConnectionFactory`, любой драйвер PDO):
+
+| Параметр | Значение |
+|---|---|
+| `dsn` | Обязательный. DSN для PDO |
+| `username`, `password` | Учётные данные |
+| `attributes` | Атрибуты PDO по имени или значению константы: `{"ATTR_TIMEOUT": 5, "ATTR_CASE": "PDO::CASE_LOWER"}`. `ATTR_ERRMODE` по умолчанию `ERRMODE_EXCEPTION` |
+| `initCommands` | SQL-команды, которые выполняются один раз после подключения, например `["SET search_path TO app"]` |
+| `pingOnBorrow` | `true` — выполнять `SELECT 1` перед повторной выдачей простаивавшего соединения (по умолчанию `false`) |
+
+**`redis`** (`RedisConnectionFactory`, нужно расширение `ext-redis`):
+
+| Параметр | По умолчанию | Значение |
+|---|---|---|
+| `host`, `port` | `127.0.0.1`, `6379` | Адрес сервера |
+| `timeout` | `1.0` | Таймаут подключения, секунды |
+| `readTimeout` | `0` | Таймаут чтения, секунды; `0` — значение phpredis по умолчанию |
+| `username`, `password` | — | Учётные данные (`username` — для ACL Redis 6) |
+| `database` | `0` | Номер базы |
+
+Соединение Redis, возвращённое внутри `MULTI`/`PIPELINE` или с выбранной другой базой, закрывается, а не переиспользуется. Блокирующие команды (`BLPOP`, `XREAD BLOCK`, `SUBSCRIBE`) держат соединение всё время ожидания: для них заведите отдельный пул.
+
+Ошибка в описании пула останавливает приложение при старте с `PoolConfigException`. При старте соединения не открываются.
+
+### Использование соединения
+
+```php
+use Sidalex\SwooleApp\Classes\Controllers\AbstractController;
+use Sidalex\SwooleApp\Classes\Controllers\Route;
+
+#[Route(uri: '/api/v1/orders', method: 'POST')]
+class CreateOrderController extends AbstractController
+{
+    public function execute(): \Swoole\Http\Response
+    {
+        $pools = $this->application->getConnectionPools();
+
+        /** @var \PDO $pdo */
+        $pdo = $pools->connection('db');   // одно и то же соединение до конца запроса
+        $pdo->beginTransaction();
+        $pdo->prepare('INSERT INTO orders (number) VALUES (?)')->execute([$this->request->post['number'] ?? '']);
+        $pdo->commit();
+
+        $count = $pools->withConnection('cache', fn (\Redis $redis) => $redis->incr('orders:created'));
+
+        $this->response->end(json_encode(['created' => $count]));
+        return $this->response;
+    }
+}
+```
+
+Методы `PoolRegistry` (`$app->getConnectionPools()`):
+
+| Метод | Что делает |
+|---|---|
+| `connection(string $name): object` | Соединение текущей корутины. Первый вызов берёт соединение из пула, следующие в той же корутине возвращают его же. Соединение возвращается в пул по завершении корутины. Дочерняя корутина (`go()`) получает своё |
+| `withConnection(string $name, callable $callback): mixed` | Выполняет callback с соединением и возвращает его результат. Если у корутины уже есть соединение, использует его; иначе берёт соединение только на время callback и возвращает его, в том числе при исключении |
+| `release(string $name): void` | Возвращает соединение корутины раньше её завершения (например, перед долгим HTTP-вызовом) |
+| `discardConnection(string $name): void` | Закрывает соединение корутины вместо возврата, после сетевой ошибки. Следующий `connection()` откроет новое |
+| `pool(string $name): ConnectionPool` | Пул текущего процесса для ручных `get()`/`put()`/`discard()` |
+| `stats(): array<string, PoolStats>` | `size`, `open`, `idle`, `borrowed`, `waiting`, `closed` каждого пула текущего процесса |
+| `define(string $name, ConnectionFactoryInterface $factory, PoolOptions $options)` | Описывает пул в коде вместо конфига |
+| `has()`, `getNames()`, `closeAll()` | Служебные; `closeAll()` приложение вызывает на `workerStop` |
+
+Соединения доступны только внутри корутины: в контроллерах, middleware, циклических задачах и обработчиках `workerStart`. Вне корутины `connection()` и `get()` выбрасывают `PoolUsageException`. Это касается и master-процесса до `start()`, и исполнителей задач (Task): task-воркеры выполняют задачи без корутины.
+
+Циклическая задача работает в одной корутине, которая не завершается, поэтому `connection()` в ней держал бы соединение вечно. Вместо этого используйте `withConnection()` на каждый запуск задачи.
+
+При работе с `ConnectionPool` напрямую всегда возвращайте взятое соединение:
+
+```php
+$pool = $app->getConnectionPools()->pool('db');
+$pdo = $pool->get();          // ждёт до waitTimeout, затем PoolTimeoutException
+try {
+    // ...
+} finally {
+    $pool->put($pdo);         // или $pool->discard($pdo), если соединение сломано
+}
+```
+
+### Собственная фабрика соединений
+
+Реализуйте `ConnectionFactoryInterface`, чтобы поместить в пул любой клиент, или `ConfigurableConnectionFactoryInterface`, чтобы описывать его в конфиге:
+
+```php
+use Sidalex\SwooleApp\Classes\Pool\ConfigurableConnectionFactoryInterface;
+
+final class ClickHouseConnectionFactory implements ConfigurableConnectionFactoryInterface
+{
+    public function __construct(private string $url) {}
+
+    public static function fromConfig(array $options): static
+    {
+        return new static((string) ($options['url'] ?? 'http://clickhouse:8123'));
+    }
+
+    public function create(): object { return new ClickHouseClient($this->url); }   // открыть соединение
+    public function isUsable(object $connection): bool { return $connection->isAlive(); } // перед повторной выдачей
+    public function reset(object $connection): void {}                                // при возврате; исключение — закрыть
+    public function close(object $connection): void { $connection->disconnect(); }     // не должен бросать исключений
+}
+```
+
+```json
+{"connectionPools": {"analytics": {"factory": "App\\Pool\\ClickHouseConnectionFactory", "url": "http://clickhouse:8123", "size": 4}}}
+```
+
+Для быстрого пула в коде есть `CallbackConnectionFactory` на замыканиях:
+
+```php
+$app->getConnectionPools()->define('mail', new CallbackConnectionFactory(
+    create: fn () => new SmtpClient('mail', 25),
+    close: fn (SmtpClient $client) => $client->quit(),
+), new PoolOptions(size: 2));
+```
+
+Описывайте пулы в коде до `createServer()` или в инициаторе контейнера состояний (`$app->getConnectionPools()->define(...)`).
+
+### Ошибки
+
+Все исключения наследуют `Sidalex\SwooleApp\Classes\Pool\Exceptions\PoolException`:
+
+| Исключение | Когда |
+|---|---|
+| `PoolConfigException` | Ошибка в описании пула (при старте) или неизвестное имя пула |
+| `PoolTimeoutException` | Все соединения заняты, и ни одно не вернулось за `waitTimeout` |
+| `PoolClosedException` | Пул закрыт: воркер останавливается |
+| `PoolUsageException` | Попытка взять соединение вне корутины, использовать пул в другом процессе после fork или вернуть соединение, взятое не из этого пула |
+
+Исключение фабрики при подключении (например, `PDOException`) передаётся вызывающему как есть; место в пуле освобождается.
+
+## Фоновые корутины воркера
+
+Фоновая корутина — долгоживущий цикл, который запускается в каждом HTTP-воркере после `workerStart`: потребитель очереди, обновление кэша, отправка outbox. Каждая получает `StopSignal` воркера и должна вернуться вскоре после того, как он выставлен:
+
+```php
+use Sidalex\SwooleApp\Application;
+use Sidalex\SwooleApp\Classes\Worker\StopSignal;
+use Sidalex\SwooleApp\Classes\Worker\WorkerCoroutineInterface;
+use Swoole\Http\Server;
+
+final class OutboxRelay implements WorkerCoroutineInterface
+{
+    public function run(StopSignal $stop, Application $application, Server $server): void
+    {
+        do {
+            $application->getConnectionPools()->withConnection('db', fn(\PDO $db) => $this->relay($db));
+        } while ($stop->sleep(1.0)); // false, как только воркер останавливается
+    }
+}
+```
+
+Классы регистрируются в конфиге, callable — в коде (до `createServer()`):
+
+```php
+$config->workerCoroutines = [OutboxRelay::class];
+
+$app->addWorkerCoroutine(function (StopSignal $stop, Application $app, Server $server): void {
+    while ($stop->sleep(30.0)) {
+        // ...
+    }
+});
+```
+
+Методы `StopSignal`:
+
+| Метод | Описание |
+|---|---|
+| `sleep(float $seconds): bool` | Спит; сразу возвращает `false`, когда воркер останавливается. При `0` и меньше сразу возвращает `true` |
+| `isStopping(): bool` | Останавливается ли воркер |
+| `stop(): void` | Будит всех спящих; приложение вызывает его на `workerExit` и `workerStop` |
+
+`$app->getStopSignal()` возвращает сигнал текущего воркера — для циклов, которые вы запускаете сами. Не используйте `Coroutine::sleep()` для долгих ожиданий в фоновых циклах: спящая корутина держит останавливающийся воркер до `max_wait_time`, и он завершается с "all coroutines are asleep - deadlock". Исключение из фоновой корутины пишется в лог; корутина не перезапускается.
+
+## Обработчик запросов
+
+Обработчик запросов получает каждый HTTP-запрос вместо маршрутизатора, контроллеров и глобальных middleware — так подключается стек PSR-15 или другой фреймворк.
+
+```php
+use Sidalex\SwooleApp\Classes\Http\RequestHandlerInterface;
+
+final class KernelHandler implements RequestHandlerInterface
+{
+    public function handle(\Swoole\Http\Request $request, \Swoole\Http\Response $response, Application $application, \Swoole\Http\Server $server): void
+    {
+        $response->end('handled');
+    }
+}
+
+$config->requestHandler = KernelHandler::class;   // или
+$app->setRequestHandler(new KernelHandler());       // до старта сервера
+```
+
+Обработчики события `request` по-прежнему вызываются до и после него.
+
+## Логирование
+
+SwooleApp пишет свои сообщения через логгер PSR-3. По умолчанию это `ErrorLogLogger`: строки `[SwooleApp] LEVEL: message` через `error_log()`. Свой логгер передаётся в конструктор или указывается классом в конфиге (у класса должен быть конструктор без обязательных аргументов):
+
+```php
+$app = new Application($config, logger: $monolog);
+
+$config->logger = \App\Logging\AppLogger::class;
+```
+
+`$app->getLogger()` возвращает логгер, `$app->setLogger()` заменяет его (вызывайте до `createServer()`). Логгер также передаётся пулам соединений и фабрикам соединений, реализующим `LoggerAwareInterface`.

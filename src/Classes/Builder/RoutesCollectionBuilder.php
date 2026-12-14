@@ -189,7 +189,12 @@ class RoutesCollectionBuilder
      */
     public function searchInRoute(\Swoole\Http\Request $request, array $routesCollection): array|null
     {
-        $uri = explode("/", $request->server['request_uri']);
+        $path = (string) ($request->server['request_uri'] ?? '/');
+        // "/api/items/" and "/api/items" are the same route; the root "/" stays as is.
+        if (strlen($path) > 1) {
+            $path = rtrim($path, '/');
+        }
+        $uri = explode("/", $path);
         return $this->findMatchingElement($routesCollection, $uri, $request->getMethod());
 
     }
@@ -205,6 +210,11 @@ class RoutesCollectionBuilder
         foreach ($array1 as $element) {
             $routePatternList = $element['route_pattern_list'];
             if (strtolower($method) != strtolower($element["method"])) {
+                continue;
+            }
+            // A route matches only a path with the same number of segments: "/api/{v}/items"
+            // must not answer "/api/v1/items/extra" or read past the end of "/api/v1".
+            if (count($routePatternList) !== count($array2)) {
                 continue;
             }
             $match = true;

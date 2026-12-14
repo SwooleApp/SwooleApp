@@ -4,18 +4,22 @@ declare(strict_types=1);
 
 namespace Sidalex\SwooleApp\Classes\Events;
 
+use Psr\Log\LoggerInterface;
 use Sidalex\SwooleApp\Application;
+use Sidalex\SwooleApp\Classes\Logger\ErrorLogLogger;
 use Swoole\Http\Server;
 
 class EventHandlerExecutor implements EventHandlerExecutorInterface
 {
     private SwooleEventHandlersRegistry $registry;
     private Application $application;
+    private LoggerInterface $logger;
 
-    public function __construct(Application $application, SwooleEventHandlersRegistry $registry)
+    public function __construct(Application $application, SwooleEventHandlersRegistry $registry, ?LoggerInterface $logger = null)
     {
         $this->application = $application;
         $this->registry = $registry;
+        $this->logger = $logger ?? new ErrorLogLogger();
     }
 
     public function executeBeforeHandlers(Server $server, EventContext $context): void
@@ -58,12 +62,13 @@ class EventHandlerExecutor implements EventHandlerExecutorInterface
 
             $this->executeMethod($instance, $method, $server, $context);
         } catch (\Throwable $e) {
-            error_log(
+            $this->logger->error(
                 sprintf(
                     "Event handler error in %s: %s",
                     $context->getEventName(),
                     $e->getMessage()
-                )
+                ),
+                ['exception' => $e]
             );
         }
     }
@@ -89,6 +94,7 @@ class EventHandlerExecutor implements EventHandlerExecutorInterface
 
         switch ($context->getEventName()) {
             case 'workerStart':
+            case 'workerExit':
             case 'workerStop':
                 $args = [$this->application, $server, $context->getWorkerId()];
                 break;

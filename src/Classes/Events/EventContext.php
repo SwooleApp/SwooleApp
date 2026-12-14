@@ -25,6 +25,14 @@ class EventContext
         return $context;
     }
 
+    public static function forWorkerExit(\Swoole\Http\Server $server, int $workerId): self
+    {
+        $context = new self();
+        $context->workerId = $workerId;
+        $context->isTaskWorker = $server->taskworker;
+        return $context;
+    }
+
     public static function forWorkerStop(\Swoole\Http\Server $server, int $workerId): self
     {
         $context = new self();

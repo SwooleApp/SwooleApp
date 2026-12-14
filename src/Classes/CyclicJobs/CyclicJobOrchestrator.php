@@ -2,7 +2,10 @@
 
 namespace Sidalex\SwooleApp\Classes\CyclicJobs;
 
+use Psr\Log\LoggerInterface;
 use Sidalex\SwooleApp\Classes\Constants\CyclicJobsDistributionStrategy;
+use Sidalex\SwooleApp\Classes\Logger\ErrorLogLogger;
+use Sidalex\SwooleApp\Classes\Worker\StopSignal;
 use Sidalex\SwooleApp\Classes\Wrapper\ConfigWrapper;
 use Swoole\Coroutine;
 use Swoole\Http\Server;
@@ -19,7 +22,9 @@ class CyclicJobOrchestrator {
      * @var int[]
      */
     private array $runningJobs = [];
-    private bool $shuttingDown = false;
+    private StopSignal $stop;
+    private LoggerInterface $logger;
+    private bool $shutdownRequested = false;
     /**
      * @var array<int|string, mixed>
      */
@@ -33,7 +38,16 @@ class CyclicJobOrchestrator {
     /**
      * @param CyclicJobsInterface[] $jobs
      */
-    public function __construct(array $jobs, ConfigWrapper $config, int $workerId, Server $server) {
+    public function __construct(
+        array $jobs,
+        ConfigWrapper $config,
+        int $workerId,
+        Server $server,
+        ?StopSignal $stop = null,
+        ?LoggerInterface $logger = null,
+    ) {
+        $this->stop = $stop ?? new StopSignal();
+        $this->logger = $logger ?? new ErrorLogLogger();
         $this->jobs = $jobs;
         $this->config = $config;
         $this->workerId = $workerId;
@@ -48,7 +62,7 @@ class CyclicJobOrchestrator {
     public function start(): void {
         // Критическая проверка: НЕ запускаем в task-воркерах
         if ($this->isTaskWorker) {
-            error_log(sprintf(
+            $this->logger->info(sprintf(
                 "[Worker %d][task_worker] Циклические задачи не запускаются в task-воркерах",
                 $this->workerId
             ));
@@ -71,7 +85,7 @@ class CyclicJobOrchestrator {
         }
 
         if ($jobsStarted > 0) {
-            error_log(sprintf(
+            $this->logger->info(sprintf(
                 "[Worker %d][http_worker] Запущено циклических задач: %d",
                 $this->workerId,
                 $jobsStarted
@@ -105,7 +119,7 @@ class CyclicJobOrchestrator {
             }
         }
 
-        error_log($logMsg);
+        $this->logger->info($logMsg);
     }
 
     /**
@@ -149,7 +163,7 @@ class CyclicJobOrchestrator {
         ];
 
         $cid = Coroutine::create(function () use ($job, $index, $jobClass) {
-            error_log(sprintf(
+            $this->logger->info(sprintf(
                 "[Worker %d][http_worker] Запущена циклическая задача: %s (интервал: %.1fс, старт через: %.1fс)",
                 $this->workerId,
                 $jobClass,
@@ -157,10 +171,10 @@ class CyclicJobOrchestrator {
                 $job->getStartupSleepSecond()
             ));
 
-            // Начальная задержка
-            Coroutine::sleep($job->getStartupSleepSecond());
+            // Начальная задержка; прерывается остановкой воркера, 0 — без задержки
+            $running = $this->stop->sleep($job->getStartupSleepSecond());
 
-            while (!$this->shuttingDown) {
+            while ($running) {
                 try {
                     $startTime = microtime(true);
                     $job->runJob();
@@ -169,15 +183,16 @@ class CyclicJobOrchestrator {
                     $this->jobStats[$index]['last_run'] = time();
                     $this->jobStats[$index]['last_duration'] = microtime(true) - $startTime;
 
-                    $this->sleepWithInterrupt($job->getTimeSleepSecond());
+                    $running = $this->stop->sleep($job->getTimeSleepSecond());
 
                 } catch (\Throwable $e) {
                     $this->handleJobError($e, $jobClass, $index);
-                    Coroutine::sleep(self::ERROR_RETRY_DELAY);
+                    $running = $this->stop->sleep(self::ERROR_RETRY_DELAY);
                 }
             }
 
-            error_log(sprintf(
+            unset($this->runningJobs[$index]);
+            $this->logger->info(sprintf(
                 "[Worker %d][http_worker] Job %s остановлен",
                 $this->workerId,
                 $jobClass
@@ -198,26 +213,13 @@ class CyclicJobOrchestrator {
             $e->getMessage(),
             $e->getTraceAsString()
         );
-        error_log($errorMsg);
+        $this->logger->error($errorMsg);
 
         $this->jobStats[$index]['errors']++;
         $this->jobStats[$index]['last_error'] = [
             'time' => time(),
             'message' => $e->getMessage(),
         ];
-    }
-
-    /**
-     * Сон с возможностью прерывания
-     */
-    private function sleepWithInterrupt(float $seconds): void {
-        $chunks = (int)ceil($seconds);
-        for ($i = 0; $i < $chunks; $i++) {
-            if ($this->shuttingDown) {
-                break;
-            }
-            Coroutine::sleep(min(1, $seconds - $i));
-        }
     }
 
     /**
@@ -228,8 +230,7 @@ class CyclicJobOrchestrator {
             ?: self::DEFAULT_MONITORING_INTERVAL;
 
         Coroutine::create(function () use ($interval) {
-            while (!$this->shuttingDown) {
-                Coroutine::sleep($interval);
+            while ($this->stop->sleep($interval)) {
                 $this->checkJobsHealth();
 
                 if ($this->config->getConfigFromKey('APP_DEBUG')) {
@@ -245,7 +246,7 @@ class CyclicJobOrchestrator {
     private function checkJobsHealth(): void {
         foreach ($this->runningJobs as $index => $cid) {
             if (!Coroutine::exists($cid)) {
-                error_log(sprintf(
+                $this->logger->warning(sprintf(
                     "[Worker %d][http_worker] Job %s упал, перезапуск...",
                     $this->workerId,
                     $this->jobStats[$index]['class'] ?? 'unknown'
@@ -271,7 +272,7 @@ class CyclicJobOrchestrator {
             'jobs' => $this->jobStats
         ];
 
-        error_log(sprintf(
+        $this->logger->debug(sprintf(
             "[Worker %d][http_worker] Cyclic jobs stats: %s",
             $this->workerId,
             json_encode($stats, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES)
@@ -279,24 +280,31 @@ class CyclicJobOrchestrator {
     }
 
     /**
-     * Остановка всех задач
+     * Остановка всех задач: будит задачи, которые ждут следующего запуска, и не даёт начать новый.
+     * Задача, которая сейчас выполняется, завершает текущий запуск. Не ждёт и не блокирует, поэтому
+     * безопасна в workerExit и workerStop (workerStop выполняется вне корутины).
      */
     public function shutdown(): void {
-        $this->shuttingDown = true;
+        $this->stop->stop();
 
-        $start = time();
-        $runningCount = count($this->runningJobs);
-
-        while (!empty($this->runningJobs) && (time() - $start) < 30) {
-            Coroutine::sleep(1);
+        if ($this->shutdownRequested) {
+            return;
         }
+        $this->shutdownRequested = true;
 
-        error_log(sprintf(
-            "[Worker %d][%s] Cyclic jobs shutdown complete. Jobs running: %d",
+        $this->logger->info(sprintf(
+            "[Worker %d][%s] Cyclic jobs shutdown requested. Jobs running: %d",
             $this->workerId,
             $this->workerType,
-            $runningCount
+            count($this->runningJobs)
         ));
+    }
+
+    /**
+     * Число задач, которые ещё не завершились.
+     */
+    public function getRunningJobsCount(): int {
+        return count($this->runningJobs);
     }
 
     /**
