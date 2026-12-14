@@ -57,6 +57,8 @@ $config->events = [
                 }
                 echo 'hook flags: ', Swoole\Runtime::getHookFlags(), "\n";
                 go(function () use ($server): void {
+                    // Fire and forget: Swoole needs an onFinish callback for it.
+                    $server->task(new BasicTaskData(LifecycleTask::class, []));
                     $result = $server->taskwait(new BasicTaskData(LifecycleTask::class, []), 5);
                     echo 'task result: ', $result instanceof TaskResulted ? json_encode([$result->isSuccess(), $result->getResult()]) : var_export($result, true), "\n";
                     Swoole\Timer::after(300, fn() => $server->shutdown());

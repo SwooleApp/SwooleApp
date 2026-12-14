@@ -359,7 +359,9 @@ $result: The result of the task execution, should be an instance of the TaskResu
 
 With `"task_enable_coroutine": true` Swoole runs every task in a coroutine and passes a `Swoole\Server\Task` object instead of the task arguments. SwooleApp registers the matching handler itself and sends the `TaskResulted` back with `$task->finish()`, so `task()` and `taskwait()` work the same in both modes. In coroutine mode a task executor may use coroutine I/O (`Coroutine::sleep`, hooked PDO or Redis) without blocking other tasks of the same task worker.
 
-[Connection pools](#connection-pools) are not available in task executors.
+In coroutine mode task executors can use [connection pools](#connection-pools): every task worker has pools of its own, opened after the fork. Use `withConnection()`, so the connection goes back to the pool when the task ends. Without `task_enable_coroutine` tasks run outside a coroutine and pools are not available.
+
+`$server->task()` without waiting needs a `finish` callback in Swoole. SwooleApp registers an empty one when there are task workers; register your own after `createServer()` if you need the results.
 
 ## BasicTaskData
 The BasicTaskData class is a part of Sidalex\SwooleApp framework and can be found in the Classes\Tasks\Data directory. It is used for creating task data to be executed by Swoole Task Worker.
@@ -507,6 +509,19 @@ $config->globalMiddlewares = [
     ]
 ];
 ```
+
+In `config.json` an entry with options is an object:
+
+```json
+"globalMiddlewares": [
+    "App\\Middleware\\AuthMiddleware",
+    {"class": "App\\Middleware\\CorsMiddleware", "options": {"origins": ["https://example.com"]}}
+]
+```
+
+Global middlewares wrap every request the router handles, in the order they are listed, around the controller and its own middlewares: `Global1 → Global2 → controller middlewares → controller`. They also run for requests without a route (the not-found controller), so a CORS or authentication middleware covers every path. A global middleware that does not call `$next` stops the request. With a [request handler](#request-handler) the router is not used, and global middlewares do not run.
+
+A global middleware that is not found or does not implement `MiddlewareInterface` stops the application at start-up. The `#[GlobalMiddleware]` attribute is deprecated: it never had any effect.
 
 ### Controller-specific Middleware
 
@@ -1014,7 +1029,7 @@ class CreateOrderController extends AbstractController
 | `define(string $name, ConnectionFactoryInterface $factory, PoolOptions $options)` | Defines a pool in code instead of the config |
 | `has()`, `getNames()`, `closeAll()` | Introspection; `closeAll()` is called by the application on `workerStop` |
 
-Connections are only available inside a coroutine: in controllers, middleware, cyclic jobs and `workerStart` handlers. Outside a coroutine, `connection()` and `get()` throw `PoolUsageException`. This covers the master process before `start()`, and task executors too: task workers run tasks without a coroutine.
+Connections are only available inside a coroutine: in controllers, middleware, cyclic jobs, worker coroutines, `workerStart` handlers and, with `"task_enable_coroutine": true`, task executors. Outside a coroutine, `connection()` and `get()` throw `PoolUsageException`. This covers the master process before `start()` and task executors without `task_enable_coroutine`, which run tasks outside a coroutine.
 
 A cyclic job runs in one coroutine that never ends, so `connection()` there would hold the connection forever. Use `withConnection()` for each run of the job instead.
 
@@ -1145,7 +1160,7 @@ $config->requestHandler = KernelHandler::class;   // or
 $app->setRequestHandler(new KernelHandler());       // before the server starts
 ```
 
-The `request` event handlers still run before and after it.
+The `request` event handlers still run before and after it; global middlewares and controllers do not.
 
 ## Logging
 
@@ -1505,7 +1520,9 @@ $result: результат выполнения задачи, должен бы
 
 С `"task_enable_coroutine": true` Swoole выполняет каждую задачу в корутине и передаёт объект `Swoole\Server\Task` вместо аргументов задачи. SwooleApp сам регистрирует подходящий обработчик и возвращает `TaskResulted` через `$task->finish()`, поэтому `task()` и `taskwait()` работают одинаково в обоих режимах. В режиме корутин исполнитель задачи может использовать корутинный ввод-вывод (`Coroutine::sleep`, PDO или Redis с хуками), не блокируя другие задачи того же task-воркера.
 
-[Пулы соединений](#пулы-соединений) в исполнителях задач недоступны.
+В режиме корутин исполнители задач могут использовать [пулы соединений](#пулы-соединений): у каждого task-воркера свои пулы, открытые после fork. Используйте `withConnection()`, чтобы соединение вернулось в пул по окончании задачи. Без `task_enable_coroutine` задачи выполняются вне корутины, и пулы недоступны.
+
+Для `$server->task()` без ожидания Swoole нужен колбэк `finish`. SwooleApp регистрирует пустой, если есть task-воркеры; если вам нужны результаты, зарегистрируйте свой после `createServer()`.
 
 ## Класс BasicTaskData
 
@@ -1638,6 +1655,19 @@ $config->globalMiddlewares = [
     ]
 ];
 ```
+
+В `config.json` элемент с опциями записывается объектом:
+
+```json
+"globalMiddlewares": [
+    "App\\Middleware\\AuthMiddleware",
+    {"class": "App\\Middleware\\CorsMiddleware", "options": {"origins": ["https://example.com"]}}
+]
+```
+
+Глобальные middleware оборачивают каждый запрос, который обрабатывает маршрутизатор, в порядке перечисления, снаружи от контроллера и его собственных middleware: `Global1 → Global2 → middleware контроллера → контроллер`. Они выполняются и для запросов без маршрута (контроллер 404), поэтому CORS или аутентификация покрывают все пути. Глобальный middleware, который не вызывает `$next`, завершает запрос. С [обработчиком запросов](#обработчик-запросов) маршрутизатор не используется, и глобальные middleware не выполняются.
+
+Если глобальный middleware не найден или не реализует `MiddlewareInterface`, приложение не запускается. Атрибут `#[GlobalMiddleware]` устарел: он никогда ни на что не влиял.
 
 ### Middleware для контроллеров
 
@@ -2148,7 +2178,7 @@ class CreateOrderController extends AbstractController
 | `define(string $name, ConnectionFactoryInterface $factory, PoolOptions $options)` | Описывает пул в коде вместо конфига |
 | `has()`, `getNames()`, `closeAll()` | Служебные; `closeAll()` приложение вызывает на `workerStop` |
 
-Соединения доступны только внутри корутины: в контроллерах, middleware, циклических задачах и обработчиках `workerStart`. Вне корутины `connection()` и `get()` выбрасывают `PoolUsageException`. Это касается и master-процесса до `start()`, и исполнителей задач (Task): task-воркеры выполняют задачи без корутины.
+Соединения доступны только внутри корутины: в контроллерах, middleware, циклических задачах, фоновых корутинах, обработчиках `workerStart` и, при `"task_enable_coroutine": true`, в исполнителях задач. Вне корутины `connection()` и `get()` выбрасывают `PoolUsageException`. Это касается master-процесса до `start()` и исполнителей задач без `task_enable_coroutine`: тогда задачи выполняются вне корутины.
 
 Циклическая задача работает в одной корутине, которая не завершается, поэтому `connection()` в ней держал бы соединение вечно. Вместо этого используйте `withConnection()` на каждый запуск задачи.
 
@@ -2277,7 +2307,7 @@ $config->requestHandler = KernelHandler::class;   // или
 $app->setRequestHandler(new KernelHandler());       // до старта сервера
 ```
 
-Обработчики события `request` по-прежнему вызываются до и после него.
+Обработчики события `request` по-прежнему вызываются до и после него; глобальные middleware и контроллеры — нет.
 
 ## Логирование
 

@@ -6,7 +6,10 @@ use Psr\Log\LoggerAwareInterface;
 use Psr\Log\LoggerInterface;
 use Sidalex\SwooleApp\Classes\Builder\ConfigBuilder;
 use Sidalex\SwooleApp\Classes\Constants\ApplicationConstants;
+use Sidalex\SwooleApp\Classes\Controllers\ControllerInterface;
 use Sidalex\SwooleApp\Classes\Http\RequestHandlerInterface;
+use Sidalex\SwooleApp\Classes\Middleware\ConfigurableMiddlewareInterface;
+use Sidalex\SwooleApp\Classes\Middleware\MiddlewareInterface;
 use Sidalex\SwooleApp\Classes\Logger\ErrorLogLogger;
 use Sidalex\SwooleApp\Classes\Tasks\Executors\TaskExecutorInterface;
 use Sidalex\SwooleApp\Classes\Builder\NotFoundControllerBuilder;
@@ -300,6 +303,14 @@ class Application implements LoggerAwareInterface {
             });
         }
 
+        // Swoole needs a finish callback once tasks are sent with $server->task() (fire and forget);
+        // without one every such task ends with the warning "require 'onFinish' callback".
+        // Applications that need the results may register their own "finish" callback after createServer().
+        if (($this->server->setting['task_worker_num'] ?? 0) > 0) {
+            $this->server->on('finish', static function (Server $server, int $taskId, mixed $result): void {
+            });
+        }
+
         // Обработчик connect
         $this->server->on("connect", function (Server $server, int $fd, int $reactorId) use ($app) {
             $context = EventContext::forConnect($server, $fd, $reactorId);
@@ -540,25 +551,74 @@ class Application implements LoggerAwareInterface {
     }
 
     /**
-     * Инициализация глобальных middleware
+     * Global middlewares from the `globalMiddlewares` config key: a class name, or
+     * `{"class": ..., "options": {...}}` (an array or, from JSON, an object).
+     * They wrap every request handled by the router, including the not-found controller.
      */
     protected function initGlobalMiddlewares(): void {
         $globalMiddlewaresConfig = $this->config->getConfigFromKey('globalMiddlewares');
-        if (is_array($globalMiddlewaresConfig)) {
-            foreach ($globalMiddlewaresConfig as $middlewareConfig) {
-                if (is_string($middlewareConfig)) {
-                    $this->globalMiddlewares[] = [
-                        'class' => $middlewareConfig,
-                        'options' => []
-                    ];
-                } elseif (is_array($middlewareConfig) && isset($middlewareConfig['class'])) {
-                    $this->globalMiddlewares[] = [
-                        'class' => $middlewareConfig['class'],
-                        'options' => $middlewareConfig['options'] ?? []
-                    ];
-                }
-            }
+        if (!is_array($globalMiddlewaresConfig)) {
+            return;
         }
+
+        foreach ($globalMiddlewaresConfig as $index => $middlewareConfig) {
+            if ($middlewareConfig instanceof \stdClass) {
+                // json_decode() without "assoc" gives objects; options may be nested objects too.
+                $middlewareConfig = json_decode((string) json_encode($middlewareConfig), true);
+            }
+
+            if (is_string($middlewareConfig)) {
+                $class = $middlewareConfig;
+                $options = [];
+            } elseif (is_array($middlewareConfig) && isset($middlewareConfig['class']) && is_string($middlewareConfig['class'])) {
+                $class = $middlewareConfig['class'];
+                $options = (array) ($middlewareConfig['options'] ?? []);
+            } else {
+                throw new \RuntimeException(sprintf(
+                    'globalMiddlewares[%s] must be a class name or an object with a "class" key.',
+                    $index,
+                ));
+            }
+
+            if (!Utilities::classImplementInterface($class, MiddlewareInterface::class)) {
+                throw new \RuntimeException(sprintf(
+                    'Global middleware "%s" must implement %s.',
+                    $class,
+                    MiddlewareInterface::class,
+                ));
+            }
+
+            $this->globalMiddlewares[] = ['class' => $class, 'options' => $options];
+        }
+    }
+
+    /**
+     * Runs the global middlewares around the controller; the controller runs its own middlewares.
+     */
+    private function runWithGlobalMiddlewares(
+        \Swoole\Http\Request $request,
+        \Swoole\Http\Response $response,
+        ControllerInterface $controller,
+    ): \Swoole\Http\Response {
+        $middlewares = $this->globalMiddlewares;
+
+        $runner = function (\Swoole\Http\Request $request, \Swoole\Http\Response $response) use (&$runner, &$middlewares, $controller): \Swoole\Http\Response {
+            if ($middlewares === []) {
+                return $controller->executeWithMiddlewares();
+            }
+
+            ['class' => $class, 'options' => $options] = array_shift($middlewares);
+            $middleware = Utilities::classImplementInterface($class, ConfigurableMiddlewareInterface::class)
+                ? new $class($options)
+                : new $class();
+            if (!$middleware instanceof MiddlewareInterface) {
+                throw new \RuntimeException("Global middleware {$class} must implement MiddlewareInterface");
+            }
+
+            return $middleware->process($request, $response, $this, $runner);
+        };
+
+        return $runner($request, $response);
     }
 
     /**
@@ -593,7 +653,11 @@ class Application implements LoggerAwareInterface {
         }
 
         $controller->setApplication($this, $server);
-        $response = $controller->executeWithMiddlewares();
+        if ($this->globalMiddlewares === []) {
+            $controller->executeWithMiddlewares();
+        } else {
+            $this->runWithGlobalMiddlewares($request, $response, $controller);
+        }
         unset($controller);
     }
 

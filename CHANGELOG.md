@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.1 — unreleased
+
+### Fixed
+- `globalMiddlewares` from the config were read but never run. They now wrap every request handled by the router, around the controller and its own middlewares, including requests without a route (the not-found controller).
+- Entries of `globalMiddlewares` decoded from JSON as objects (`{"class": ..., "options": ...}`) were silently ignored by the application and rejected by `MiddlewareConfigValidator`.
+- `$server->task()` without waiting printed "require 'onFinish' callback": the application now registers an empty `finish` callback when there are task workers. Register your own after `createServer()` to receive the results.
+- README: connection pools do work in task executors when `task_enable_coroutine` is on.
+
+### Changed
+- A global middleware that is not found or does not implement `MiddlewareInterface` now stops the application at start-up (it used to be ignored, as were all global middlewares).
+
+### Deprecated
+- The `#[GlobalMiddleware]` attribute: it has never been read by the framework. Use the `globalMiddlewares` config key.
+
 ## 0.4.0 — unreleased
 
 ### Added
